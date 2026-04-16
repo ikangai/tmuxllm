@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from .events import Kind
+from .events import Event, Kind, Tier
+from .tmux import TmuxClient
 
 _KIND_MAP = {
     "activity": Kind.ACTIVITY,
@@ -56,3 +59,66 @@ class HookListener:
 
     def stop(self) -> None:
         self._stop_event.set()
+
+
+@dataclass
+class _Snapshot:
+    cmd: str = ""
+    tpgid: int = -1
+
+
+@dataclass
+class Poller:
+    tmux: TmuxClient
+    pane: str
+    shell_pid: int
+    on_event: Callable[[Event], None]
+    interval_s: float = 0.1
+    _stop: asyncio.Event = field(default_factory=asyncio.Event)
+    _snap: _Snapshot = field(default_factory=_Snapshot)
+
+    async def _read_tpgid(self, tty: str) -> int:
+        # ps -o tpgid= -t <tty>; strip leading /dev/.
+        proc = await asyncio.create_subprocess_exec(
+            "ps",
+            "-o",
+            "tpgid=",
+            "-t",
+            tty.removeprefix("/dev/"),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, _ = await proc.communicate()
+        for line in out.decode().splitlines():
+            try:
+                return int(line.strip())
+            except ValueError:
+                continue
+        return -1
+
+    async def run(self) -> None:
+        tty = await self.tmux.pane_tty(self.pane)
+        while not self._stop.is_set():
+            now = time.time()
+            cmd = await self.tmux.current_command(self.pane)
+            tpgid = await self._read_tpgid(tty)
+            if cmd != self._snap.cmd and self._snap.cmd:
+                self.on_event(
+                    Event(
+                        ts=now,
+                        tier=Tier.HIGH,
+                        kind=Kind.CMD_CHANGE,
+                        payload={"from": self._snap.cmd, "to": cmd},
+                    )
+                )
+            if tpgid != self._snap.tpgid and self._snap.tpgid != -1:
+                kind = Kind.PROMPT_READY if tpgid == self.shell_pid else Kind.TOOL_STARTED
+                self.on_event(Event(ts=now, tier=Tier.HIGH, kind=kind, payload={"tpgid": tpgid}))
+            self._snap = _Snapshot(cmd=cmd, tpgid=tpgid)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=self.interval_s)
+            except TimeoutError:
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
