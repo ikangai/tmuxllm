@@ -130,6 +130,41 @@ async def test_poller_detects_cmd_change(tmux_server, pane_id):
 
 
 @pytest.mark.tmux
+async def test_poller_ignores_failed_tpgid_reads(monkeypatch, tmux_server, pane_id):
+    """When _read_tpgid returns -1 (ps hiccup) after a valid read, no event is emitted."""
+    events: list = []
+    t = TmuxClient(socket=tmux_server)
+    shell_pid = await t.pane_pid(pane_id)
+    poller = Poller(
+        tmux=t,
+        pane=pane_id,
+        shell_pid=shell_pid,
+        interval_s=0.02,
+        on_event=events.append,
+    )
+
+    # Sequence: real → -1 → real. Old logic would emit TOOL_STARTED(tpgid=-1)
+    # on the second read.
+    responses = iter([shell_pid, -1, shell_pid, shell_pid, shell_pid])
+
+    async def fake_read_tpgid(_tty: str) -> int:
+        try:
+            return next(responses)
+        except StopIteration:
+            return shell_pid
+
+    monkeypatch.setattr(poller, "_read_tpgid", fake_read_tpgid)
+
+    task = asyncio.create_task(poller.run())
+    await asyncio.sleep(0.2)  # several iterations
+    poller.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+
+    spurious = [ev for ev in events if ev.payload.get("tpgid") == -1]
+    assert spurious == [], f"spurious events from -1 read: {spurious}"
+
+
+@pytest.mark.tmux
 async def test_poller_stop_is_clean(tmux_server, pane_id):
     """Stop mid-interval must return quickly."""
     t = TmuxClient(socket=tmux_server)

@@ -112,10 +112,14 @@ class Poller:
                         payload={"from": self._snap.cmd, "to": cmd},
                     )
                 )
-            if tpgid != self._snap.tpgid and self._snap.tpgid != -1:
+            # Treat -1 as "read failed"; don't emit or update snapshot.
+            if tpgid != -1 and tpgid != self._snap.tpgid and self._snap.tpgid != -1:
                 kind = Kind.PROMPT_READY if tpgid == self.shell_pid else Kind.TOOL_STARTED
                 self.on_event(Event(ts=now, tier=Tier.HIGH, kind=kind, payload={"tpgid": tpgid}))
-            self._snap = _Snapshot(cmd=cmd, tpgid=tpgid)
+            self._snap = _Snapshot(
+                cmd=cmd,
+                tpgid=tpgid if tpgid != -1 else self._snap.tpgid,
+            )
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self.interval_s)
             except TimeoutError:
