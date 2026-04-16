@@ -1,6 +1,6 @@
 import pytest
 
-from tmuxllm.tmux import TmuxClient
+from tmuxllm.tmux import TmuxClient, TmuxError
 
 pytestmark = pytest.mark.tmux
 
@@ -28,3 +28,20 @@ async def test_send_keys_literal(tmux_server, pane_id):
     await asyncio.sleep(0.3)
     text = await t.capture_pane(pane_id)
     assert "hello" in text
+
+
+async def test_run_raises_tmux_error_on_failure(tmux_server):
+    t = TmuxClient(socket=tmux_server)
+    with pytest.raises(TmuxError) as ei:
+        await t._run("kill-session", "-t", "nonexistent-session-xyz")
+    assert ei.value.exit_code is not None and ei.value.exit_code != 0
+    assert "nonexistent" in ei.value.stderr
+
+
+async def test_run_raises_tmux_error_on_timeout(tmux_server, pane_id):
+    t = TmuxClient(socket=tmux_server)
+    # Force a timeout by passing an absurdly short window. Even the fastest
+    # subprocess spawn takes >1µs, so this reliably hits the timeout path.
+    with pytest.raises(TmuxError) as ei:
+        await t._run("display-message", "-p", "-t", pane_id, "x", timeout=0.000001)
+    assert ei.value.timeout_s == 0.000001
