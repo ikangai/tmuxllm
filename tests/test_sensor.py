@@ -95,6 +95,28 @@ async def test_listener_stop_is_clean(short_tmp):
     await asyncio.wait_for(task, timeout=1.0)
 
 
+async def test_listener_closes_server_if_startup_fails_after_bind(short_tmp, monkeypatch):
+    """If anything in setup raises AFTER start_unix_server succeeds, the server
+    must still be closed so we don't leak the bound socket + fd."""
+    sock_path = short_tmp / "agent.sock"
+    listener = HookListener(str(sock_path), on_event=lambda _: None)
+
+    # Force os.chmod (called right after bind) to fail.
+    def broken_chmod(path, mode):
+        raise PermissionError(f"simulated: {path}")
+
+    import tmuxllm.sensor as sensor_mod
+
+    monkeypatch.setattr(sensor_mod.os, "chmod", broken_chmod)
+
+    task = asyncio.create_task(listener.run())
+    with pytest.raises(PermissionError):
+        await asyncio.wait_for(task, timeout=1.0)
+
+    # Server must not be left serving.
+    assert listener._server is None or not listener._server.is_serving()
+
+
 # --- Poller tests ---
 
 
