@@ -276,3 +276,30 @@ async def test_regex_pass_no_event_without_match():
     scanner = RegexScanner(DEFAULT_PATTERNS, capture=fake_capture, on_event=events.append)
     await scanner.scan_once()
     assert events == []
+
+
+async def test_regex_pass_debounce_survives_wallclock_jump(monkeypatch):
+    """Wall-clock jumping backward (NTP resync) must NOT stall scans."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    calls = 0
+
+    async def fake_capture() -> str:
+        nonlocal calls
+        calls += 1
+        return "error: boom"
+
+    scanner = RegexScanner(
+        DEFAULT_PATTERNS, capture=fake_capture, on_event=lambda _: None, min_interval_s=0.02
+    )
+    await scanner.scan_once()
+    # Simulate NTP pulling wall-clock back by 1 hour AFTER the scan.
+    import tmuxllm.sensor as sensor_mod
+
+    real_time = sensor_mod.time.time
+    monkeypatch.setattr(sensor_mod.time, "time", lambda: real_time() - 3600.0)
+    # Sleep past the monotonic interval so debounce should allow another scan.
+    await asyncio.sleep(0.03)
+    await scanner.scan_once()
+    assert calls == 2, "debounce must use monotonic clock, not wall-clock"

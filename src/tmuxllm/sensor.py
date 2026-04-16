@@ -147,15 +147,18 @@ class RegexScanner:
         self._matcher = PatternMatcher(self.patterns)
 
     async def scan_once(self) -> None:
-        now = time.time()
-        if now - self._last_scan_ts < self.min_interval_s:
+        # Debounce on monotonic clock (immune to NTP skew);
+        # Event.ts uses wall-clock for human/LLM-readable timestamps.
+        mono = time.monotonic()
+        if mono - self._last_scan_ts < self.min_interval_s:
             return
-        self._last_scan_ts = now
+        self._last_scan_ts = mono
+        ts = time.time()
         text = await self.capture()
         for h in self._matcher.scan(text):
             self.on_event(
                 Event(
-                    ts=now,
+                    ts=ts,
                     tier=Tier.HIGH,
                     kind=Kind.PATTERN_MATCH,
                     payload={"name": h.name, "count": h.count, "sample": h.sample},
