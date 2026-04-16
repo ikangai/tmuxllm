@@ -24,7 +24,7 @@ class HookListener:
         self._on_event = on_event
         self.ready = asyncio.Event()
         self._stop_event = asyncio.Event()
-        self._server: asyncio.base_events.Server | None = None
+        self._server: asyncio.Server | None = None
 
     async def run(self) -> None:
         try:
@@ -75,8 +75,8 @@ class Poller:
     shell_pid: int
     on_event: Callable[[Event], None]
     interval_s: float = 0.1
-    _stop: asyncio.Event = field(default_factory=asyncio.Event)
-    _snap: _Snapshot = field(default_factory=_Snapshot)
+    _stop: asyncio.Event = field(init=False, default_factory=asyncio.Event)
+    _snap: _Snapshot = field(init=False, default_factory=_Snapshot)
 
     async def _read_tpgid(self, tty: str) -> int:
         # ps -o tpgid= -t <tty>; strip leading /dev/.
@@ -135,7 +135,11 @@ class RegexScanner:
     capture: Callable[[], Awaitable[str]]
     on_event: Callable[[Event], None]
     min_interval_s: float = 0.1
-    _last_scan_ts: float = 0.0
+    _last_scan_ts: float = field(init=False, default=0.0)
+    _matcher: PatternMatcher = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._matcher = PatternMatcher(self.patterns)
 
     async def scan_once(self) -> None:
         now = time.time()
@@ -143,8 +147,7 @@ class RegexScanner:
             return
         self._last_scan_ts = now
         text = await self.capture()
-        hits = PatternMatcher(self.patterns).scan(text)
-        for h in hits:
+        for h in self._matcher.scan(text):
             self.on_event(
                 Event(
                     ts=now,
