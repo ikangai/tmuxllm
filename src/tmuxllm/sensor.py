@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .classifier import Pattern, PatternMatcher
 from .events import Event, Kind, Tier
 from .tmux import TmuxClient
 
@@ -122,3 +123,29 @@ class Poller:
 
     def stop(self) -> None:
         self._stop.set()
+
+
+@dataclass
+class RegexScanner:
+    patterns: tuple[Pattern, ...]
+    capture: Callable[[], Awaitable[str]]
+    on_event: Callable[[Event], None]
+    min_interval_s: float = 0.1
+    _last_scan_ts: float = 0.0
+
+    async def scan_once(self) -> None:
+        now = time.time()
+        if now - self._last_scan_ts < self.min_interval_s:
+            return
+        self._last_scan_ts = now
+        text = await self.capture()
+        hits = PatternMatcher(self.patterns).scan(text)
+        for h in hits:
+            self.on_event(
+                Event(
+                    ts=now,
+                    tier=Tier.HIGH,
+                    kind=Kind.PATTERN_MATCH,
+                    payload={"name": h.name, "count": h.count, "sample": h.sample},
+                )
+            )

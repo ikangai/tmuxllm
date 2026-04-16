@@ -145,3 +145,77 @@ async def test_poller_stop_is_clean(tmux_server, pane_id):
     await asyncio.sleep(0.05)
     poller.stop()
     await asyncio.wait_for(task, timeout=1.5)
+
+
+# --- RegexScanner tests ---
+
+
+async def test_regex_pass_emits_pattern_match():
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    events: list = []
+
+    async def fake_capture() -> str:
+        return "Please enter sudo Password: "
+
+    scanner = RegexScanner(DEFAULT_PATTERNS, capture=fake_capture, on_event=events.append)
+    await scanner.scan_once()
+    kinds = [e.kind for e in events]
+    assert Kind.PATTERN_MATCH in kinds
+    match_event = next(e for e in events if e.kind is Kind.PATTERN_MATCH)
+    assert match_event.payload["name"] == "password"
+
+
+async def test_regex_pass_debounces():
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    calls = 0
+
+    async def fake_capture() -> str:
+        nonlocal calls
+        calls += 1
+        return "error: boom"
+
+    scanner = RegexScanner(
+        DEFAULT_PATTERNS, capture=fake_capture, on_event=lambda _: None, min_interval_s=0.1
+    )
+    await scanner.scan_once()
+    # Second call within debounce window should no-op.
+    await scanner.scan_once()
+    assert calls == 1
+
+
+async def test_regex_pass_scans_again_after_interval():
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    calls = 0
+
+    async def fake_capture() -> str:
+        nonlocal calls
+        calls += 1
+        return "error: boom"
+
+    scanner = RegexScanner(
+        DEFAULT_PATTERNS, capture=fake_capture, on_event=lambda _: None, min_interval_s=0.02
+    )
+    await scanner.scan_once()
+    await asyncio.sleep(0.05)
+    await scanner.scan_once()
+    assert calls == 2
+
+
+async def test_regex_pass_no_event_without_match():
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    events: list = []
+
+    async def fake_capture() -> str:
+        return "just some harmless output\n"
+
+    scanner = RegexScanner(DEFAULT_PATTERNS, capture=fake_capture, on_event=events.append)
+    await scanner.scan_once()
+    assert events == []
