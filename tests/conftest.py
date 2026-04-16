@@ -1,13 +1,16 @@
+import contextlib
+import os
 import shutil
 import subprocess
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
 
 @pytest.fixture
-def tmux_server(tmp_path) -> Iterator[str]:
+def tmux_server() -> Iterator[str]:
     """Ephemeral tmux server on a unique socket. Yields the socket name."""
     if shutil.which("tmux") is None:
         pytest.skip("tmux not installed")
@@ -34,6 +37,10 @@ def tmux_server(tmp_path) -> Iterator[str]:
         yield socket
     finally:
         subprocess.run(["tmux", "-L", socket, "kill-server"], check=False)
+        # tmux's kill-server doesn't always unlink the socket file on macOS.
+        sock_path = Path(f"/tmp/tmux-{os.getuid()}/{socket}")
+        with contextlib.suppress(FileNotFoundError):
+            sock_path.unlink()
 
 
 @pytest.fixture

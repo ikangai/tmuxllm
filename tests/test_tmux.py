@@ -1,8 +1,23 @@
+import asyncio
+
 import pytest
 
 from tmuxllm.tmux import TmuxClient, TmuxError
 
 pytestmark = pytest.mark.tmux
+
+
+async def _poll_until(predicate, *, timeout: float = 2.0, interval: float = 0.02):  # noqa: ASYNC109
+    """Poll an async predicate until it returns truthy or timeout."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    last = None
+    while loop.time() < deadline:
+        last = await predicate()
+        if last:
+            return last
+        await asyncio.sleep(interval)
+    raise AssertionError(f"predicate never became truthy within {timeout}s; last={last!r}")
 
 
 async def test_capture_pane_returns_text(tmux_server, pane_id):
@@ -19,15 +34,15 @@ async def test_display_message_current_command(tmux_server, pane_id):
 
 
 async def test_send_keys_literal(tmux_server, pane_id):
-    import asyncio
-
     t = TmuxClient(socket=tmux_server)
     await t.send_keys(pane_id, "echo hello")
     await t.send_enter(pane_id)
-    # Give the shell time to run + render.
-    await asyncio.sleep(0.3)
-    text = await t.capture_pane(pane_id)
-    assert "hello" in text
+
+    async def saw_hello():
+        text = await t.capture_pane(pane_id)
+        return "hello" in text
+
+    await _poll_until(saw_hello, timeout=2.0)
 
 
 async def test_run_raises_tmux_error_on_failure(tmux_server):
