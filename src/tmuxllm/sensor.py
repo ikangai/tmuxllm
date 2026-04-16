@@ -31,7 +31,11 @@ class HookListener:
             if os.path.exists(self.socket_path):  # noqa: ASYNC240
                 os.unlink(self.socket_path)
             os.makedirs(Path(self.socket_path).parent, exist_ok=True)  # noqa: ASYNC240
-            self._server = await asyncio.start_unix_server(self._handle, path=self.socket_path)
+            # backlog=256 (default is 100): defensive headroom for hook bursts;
+            # tmux rarely fires >10 Hz but rapid startup can queue several at once.
+            self._server = await asyncio.start_unix_server(
+                self._handle, path=self.socket_path, backlog=256
+            )
             os.chmod(self.socket_path, 0o600)
         finally:
             # Always unblock callers of ready.wait(); they can then
