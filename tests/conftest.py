@@ -50,3 +50,19 @@ def pane_id(tmux_server: str) -> str:
         ["tmux", "-L", tmux_server, "display-message", "-p", "-t", "t", "#{pane_id}"]
     )
     return out.decode().strip()
+
+
+@pytest.fixture
+def short_tmp() -> Iterator[Path]:
+    """
+    A short-path tmp dir for AF_UNIX sockets.
+
+    pytest's tmp_path lives under /private/var/folders/... which is ~130 chars
+    on macOS — over the AF_UNIX SUN_PATH limit of 104.
+    """
+    d = Path(f"/tmp/tmuxllm-test-{uuid.uuid4().hex[:8]}")
+    d.mkdir(parents=True, exist_ok=False)
+    try:
+        yield d
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
