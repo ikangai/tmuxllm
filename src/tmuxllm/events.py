@@ -21,9 +21,15 @@ class Kind(Enum):
     PANE_DEAD = "pane_dead"  # pane closed
 
 
-@dataclass(order=True)
+@dataclass
 class Event:
     ts: float
-    tier: Tier = field(compare=False)
-    kind: Kind = field(compare=False)
-    payload: dict[str, Any] = field(compare=False, default_factory=dict)
+    tier: Tier
+    kind: Kind
+    payload: dict[str, Any] = field(default_factory=dict)
+
+    def __lt__(self, other: "Event") -> bool:
+        # Sort by timestamp only; equality compares all fields (default).
+        if not isinstance(other, Event):
+            return NotImplemented
+        return self.ts < other.ts
