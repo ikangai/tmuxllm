@@ -1,0 +1,314 @@
+# tmux LLM Observation Loop — Design
+
+**Date:** 2026-04-16
+**Status:** Validated through brainstorming; pre-implementation
+
+---
+
+## 1. Purpose
+
+An efficient, tmux-native observation loop that lets an LLM drive a CLI/shell through streaming observation, preemptive reasoning, and concurrent intervention. Conceptually a **replacement for MCP tool calls**: the tmux pane itself becomes the stateful tool surface. Any shell command, script, or CLI the LLM generates becomes a "tool" with no schema declaration, and state (env, cwd, shell history, background jobs) persists across calls for free.
+
+## 2. Design summary
+
+- **Role:** agentic driver — LLM sends commands, observes, can preempt/intervene mid-execution
+- **Mode:** concurrent intervention — reasoning runs in parallel with the running tool
+- **Queue:** event log + latest-state slot + interrupt flag; one monotonic epoch counter
+- **Sensing:** three tiers (high / low / noise); curated regex matches as first-class high-priority
+- **Payload:** Rich (snapshot + events + process info + action history + rolling summary); Anthropic prompt-cache cut at the stable prefix when available
+- **Commit gate:** (α) settling-quiet + (γ) LLM-declared stability, layered
+- **Race protocol:** verify-then-act (compare-and-swap on epoch)
+- **Pane scope:** single-pane MVP with multi-pane-compatible internals (`pane_id` default-implicit)
+- **Retention:** 3 layers (current / recent log / rolling summary); deterministic compactor, Haiku fallback when the summary bloats
+- **Topology:** (Q) embedded Python library, single process, tmux hooks → Unix socket
+- **Provider:** LiteLLM-based, capability-profile-driven (Anthropic / OpenRouter / Ollama / etc.)
+
+## 3. Decision log
+
+| # | Question | Choice | Rationale |
+|---|---|---|---|
+| 1 | LLM archetype | (a) agentic driver | LLM drives the session; tmux pane is the tool surface |
+| 2 | Reasoning/execution interleaving | (3) concurrent intervention | Full general-purpose CLI driving including interactive flows |
+| 3 | Sensing classification of content matches | (i) curated regex as first-class high | Fast, deterministic hot-path for password/confirmation/error |
+| 4 | Queue topology | (B) event log + latest-state + interrupt | Minimal; epoch-oriented; accommodates tiers naturally |
+| 5 | Payload richness | (3) Rich | Diff + ANSI + cursor + process tree + summary |
+| 6 | Commit gate | (α) settling + (γ) LLM-declared, layered | Settling prevents noise loops; LLM judges semantic stability |
+| 7 | Action race protocol | (ii) verify-then-act | Epoch CAS; optimistic; no serialization |
+| 8 | Pane scope | (1) single-pane MVP, (2)-compatible internals | Start tight, pave the multi-pane path |
+| 9 | Retention + compaction | 3 layers, (x) deterministic + (z) Haiku fallback | Cheap default, semantic quality when needed |
+| 10 | Runtime topology + provider | (Q) embedded Python library, LiteLLM | Simplest single-process; multi-provider built-in |
+
+---
+
+## 4. Architecture and data flow
+
+Single Python process with five internal modules, one external dependency (a tmux session with a single pane), and one sidecar file (`pipe-pane` raw-traffic log for audit/replay).
+
+### Modules
+
+1. **Sensor** — subscribes to tmux hooks (`alert-activity`, `alert-silence`, `alert-bell`), polls `pane_current_command` / `tpgid` / TTY mode on a 100ms timer, and runs curated regexes over `capture-pane` output. Emits raw events. Writes the raw byte stream to `pipe-pane` for audit/replay.
+
+2. **Classifier** — tags each raw event with a tier (high / low / noise) and a `kind`. Drops noise. Forwards `{tier, kind, ts, payload}` downstream.
+
+3. **Queue** — the (B) structure: append-only event log (3-layer retention: current / recent log / rolling summary), single latest-state slot (logical reference, not a stored object), interrupt flag, monotonic epoch counter. Epoch bumps on every high-priority event. A background compactor (layer-2 → layer-3) runs deterministically, with Haiku fallback when the deterministic summary crosses a token budget.
+
+4. **Reasoner** — manages LLM calls via LiteLLM. One in-flight call at a time. Watches the interrupt flag; on flip, aborts the HTTP stream and starts a new call with the updated observation. Commit decided via (α) settling-quiet + (γ) LLM-declared stability. Produces tool-call payloads.
+
+5. **Dispatcher** — receives committed tool calls, performs the epoch check (verify-then-act), translates into `tmux send-keys` / `kill -s` / wait / terminate. On epoch mismatch, rejects and signals the Reasoner to re-reason with fresh observation.
+
+### Data flow (one cycle)
+
+```
+tmux pane → Sensor → Classifier → Queue (log + slot + epoch++)
+                                     ↓
+                                  Reasoner (Rich payload from 3-layer retention)
+                                     ↓
+                                  LiteLLM → tool-call response
+                                     ↓
+                                  Dispatcher (epoch check → act on pane)
+                                     ↓
+                                  tmux pane → new events → next cycle
+```
+
+### Invariants
+
+- Every action carries the epoch it was reasoned on.
+- Event log is append-only; compaction condenses, never mutates.
+- HTTP abort is the only cancellation primitive needed.
+
+---
+
+## 5. Event pipeline
+
+### Sensor setup (one-time per pane)
+
+```
+tmux set-option -t $pane monitor-activity on
+tmux set-option -t $pane monitor-silence 1       # 1s of quiet → alert-silence fires
+tmux set-option -t $pane monitor-bell on
+tmux set-hook -t $pane alert-activity "run-shell 'agent-trigger $PANE activity'"
+tmux set-hook -t $pane alert-silence  "run-shell 'agent-trigger $PANE silence'"
+tmux set-hook -t $pane alert-bell     "run-shell 'agent-trigger $PANE bell'"
+tmux pipe-pane -t $pane -o 'cat >> ~/.tmuxmcp/$PANE.raw'   # audit/replay sidecar
+```
+
+`agent-trigger` is a small script that writes a line to the embedded library's Unix socket. Fork-exec-per-activity-event is fine up to ~100 Hz.
+
+### Polling (100ms async timer, runs alongside hooks)
+
+- `tmux display-message -p -t $pane '#{pane_current_command}|#{pane_tty}'`
+- `ps -o tpgid=,state=,wchan= -t $pty` — `tpgid` is the prompt-ready signal (`tpgid == shell.pid` ⟹ tool done)
+- Diff vs previous snapshot → synthesize `cmd_change` / `prompt_ready` / `tool_started` / `mode_change`
+
+### Regex pass (on `alert-activity`, debounced to 10 Hz)
+
+`capture-pane -p -t $pane` → match curated patterns → emit `pattern_match`.
+
+Starting curated set: `Password:`, `[y/N]`, `(y/n)`, `(gdb)`, `>>>`, `error:`, `fatal:`, `Permission denied`.
+
+### Classifier tier rules
+
+| Event | Tier |
+|---|---|
+| `cmd_change` / `prompt_ready` / `tool_started` / `mode_change` / `bell` / `pattern_match` | **high** (epoch++, interrupt) |
+| `alert-silence` | **high** (epoch++, interrupt, arms commit-gate settling) |
+| `alert-activity` alone | **low** (coalesce) |
+| activity > 10 Hz, cursor-only escapes, resizes | **noise** (drop) |
+
+### Queue internals
+
+```python
+event_log: Deque[Event]          # ring buffer, bounded (layer-2 retention)
+rolling_summary: str             # layer-3, maintained by background compactor
+interrupt_flag: asyncio.Event
+epoch: int                       # monotonic, ++ on every high-priority event
+```
+
+The "latest-state slot" is a **logical reference**, not a stored object — "next reasoning window = (last_reasoned_epoch, current_epoch]". The Reasoner materializes the Rich payload at call-start from event log + fresh `capture-pane` + process info + rolling summary. Pre-building on every event would waste work under bursts.
+
+---
+
+## 6. Reasoning loop
+
+### Rich payload structure (per call)
+
+```
+[SYSTEM]     persona + tool schema + capability profile
+[LAYER 3]    rolling_summary text
+[LAYER 2]    last N structured events [{ts, tier, kind, payload}, ...]
+[LAYER 1]    current observation:
+               epoch, trigger kind,
+               pane visible (ANSI-preserved, capture-pane -p -e),
+               pane scrollback (plain, -p -S -200),
+               cursor + pane dims,
+               process info (pane_current_command, fg pid, state, wchan, tpgid==shell),
+               action history (last 5 tool calls with ts + epoch)
+```
+
+When Anthropic prompt caching is available, cache-prefix cut at `[SYSTEM][LAYER 3]` (stable) vs `[LAYER 2][LAYER 1]` (churning tail).
+
+### Reasoner lifecycle (asyncio)
+
+```python
+async def reason_loop():
+    while not done:
+        # (α) settling gate: don't start a call mid-burst
+        await settled(queue.interrupt_flag, settling_window_ms)
+        queue.interrupt_flag.clear()
+        reasoning_epoch = queue.epoch
+        payload = build_rich_payload()
+
+        try:
+            async for delta in llm.stream(payload):
+                if queue.interrupt_flag.is_set():
+                    raise CancelledByInterrupt          # aborts HTTP stream
+                accumulate(delta)
+            decision = finalize()
+            # (γ) LLM-declared stability gate
+            if decision.commit_now:
+                dispatcher.submit(decision.tool_call, reasoning_epoch)
+            # else: keep_watching → loop back
+        except CancelledByInterrupt:
+            continue                                     # back to settling gate
+```
+
+Two gates in series:
+
+- **(α) settling** — Reasoner only *starts* a call after the interrupt flag has been unset for `settling_window_ms`, or `alert-silence` explicitly arms it. Prevents launching doomed calls mid-burst.
+- **(γ) LLM declaration** — on completion, LLM response carries `commit_now: bool`. False → discard and wait for next event.
+
+### Dispatcher (verify-then-act)
+
+```python
+def submit(tool_call, reasoning_epoch):
+    if queue.epoch > reasoning_epoch:
+        reasoner.signal_stale()                # → triggers re-reason
+        return
+    translate_and_execute(tool_call)
+```
+
+### Tool translation
+
+- `send_keys(keys)` → `tmux send-keys -l -t $pane '{keys}'` (`-l` literal; needed for `$`, `;`, etc.)
+- `send_signal(name)` → `kill -s {name} -- -{foreground_pgid}` (signals the process group, not just the pid)
+- `wait(ms)` → no-op; Reasoner just loops
+- `wait(until_event=kind)` → suspends Reasoner until matching event fires
+- `done(summary, exit_status)` → terminates session, surfaces result to outer caller
+
+---
+
+## 7. Retention + multi-provider
+
+### 3-layer retention
+
+| Layer | Content | Owner | Bounds |
+|---|---|---|---|
+| 1 Current | snapshot + process info + trigger | Reasoner, built per call | n/a |
+| 2 Recent log | verbatim events, last N or last T-60s | Queue (ring buffer) | `max(N_events, T_age)` |
+| 3 Rolling summary | compacted older history (text) | Queue + background Compactor | token budget |
+
+### Compaction (background task)
+
+Fires when layer-2 evicts an event *or* total payload exceeds its token budget.
+
+**(x) Deterministic (default):** group evicted events by `cmd_change`-span (a natural unit of work) and emit one bullet per span:
+
+```
+T-5m03s: cmd=npm   exit=0 events=127 regex_hits=[deprecation x2]
+T-3m20s: cmd=pytest exit=1 events=48 regex_hits=[FAIL x3]
+T-2m15s: cmd=rg    exit=0 events=2
+```
+
+Appended to `rolling_summary`. Cheap, lossless on structured fields.
+
+**(z) Haiku fallback:** when `rolling_summary` exceeds `summary_budget_tokens`, a background `asyncio` task sends summary + oldest chunk to Claude Haiku for semantic compaction, replacing both. Never blocks the Reasoner. On rate-limit / auth failure → keep deterministic summary growing until next attempt.
+
+### Multi-provider via LiteLLM
+
+```python
+from litellm import acompletion
+response = await acompletion(
+    model=cfg.provider_model,   # anthropic/claude-opus-4-6 | openrouter/qwen-max | ollama/qwen2.5 | ...
+    messages=[...], tools=[...], stream=True,
+    api_base=cfg.api_base, api_key=cfg.api_key,
+)
+```
+
+### Capability profiles (per-provider config)
+
+```yaml
+# config/providers/claude-opus.yaml
+model: anthropic/claude-opus-4-6
+context_window: 200000
+tool_use_native: true
+prompt_caching: true          # cache cut at [SYSTEM][LAYER 3]
+settling_window_ms: 300
+```
+
+```yaml
+# config/providers/qwen-local.yaml
+model: ollama/qwen2.5:7b
+api_base: http://localhost:11434
+context_window: 8192
+tool_use_native: true
+prompt_caching: false
+layer2_max_events: 5          # aggressive compaction for 8k window
+layer2_max_age_s: 15
+snapshot_scope: visible_only  # no scrollback in payload
+haiku_fallback: false
+settling_window_ms: 1000      # slower inference → longer settling
+```
+
+The payload builder reads this profile and degrades gracefully: small local models → tighter layers, visible-only snapshot, less process detail; Claude Opus → generous history + cached stable prefix.
+
+---
+
+## 8. MVP scope, phased plan, known risks
+
+### Phase 0 (MVP — prove the loop)
+
+- (Q) embedded Python library, single pane, `pane_id = default` implicit
+- Sensor: `alert-activity` / `alert-silence` / `alert-bell` hooks + 100ms poll
+- Small curated regex set (`Password:`, `[y/N]`, `(gdb)`, `>>>`, `error:`, `fatal:`)
+- Classifier, Queue (B), Reasoner, Dispatcher as specified
+- Rich payload — **always full, no diff yet**
+- Deterministic compactor (x) only; **Haiku fallback deferred**
+- **Anthropic-only** provider; capability infra in place, one profile populated
+- Core tools: `send_keys` / `send_signal` / `wait` / `done`
+
+### Phase 1 (multi-provider + polish)
+
+LiteLLM + OpenRouter + Ollama profiles; Haiku fallback; Anthropic prompt-cache cut points; diff-compressed snapshots for large payloads; token-spend telemetry.
+
+### Phase 2 (expand scope)
+
+Multi-pane (`pane_id` explicit, `spawn_pane` / `focus_pane` / `close_pane`); extended tools (`read_file` / `write_file` / `abort_and_retry` / `set_regex`); (P) daemon topology as optional deploy mode.
+
+### Phase 3+ (coordination & durability)
+
+Multi-agent coordinator; session persistence/resume; hook-script message bus (R) for polyglot consumers; structured replay mode.
+
+### Known risks / open details
+
+- **60-fps progress bars** bypass the 10 Hz debounce. Needs adaptive throttling on sustained output rate.
+- **Named keys for TUIs** — `tmux send-keys -l` is literal-only. Split into `send_text(literal)` + `send_key(named)` (e.g. `Escape`, `F3`, `Up`) in the toolset.
+- **Fast password echo (sudo)** — short echo windows. `Password:` regex may need a priority path that commits immediately, bypassing (α) settling.
+- **Malformed tool-calls from small local models** — parser-retry loop around finalize.
+- **Pane death** — Sensor watches for `pane_dead`; Reasoner surfaces `done(status=PANE_DIED)`.
+- **Security** — LLM gets arbitrary shell access. Sandboxing (container / dedicated tmux server / user namespace) is the deployer's responsibility; document prominently.
+- **True replay** needs a structured session log (event log + LLM I/O + dispatcher actions), not just `pipe-pane` bytes.
+
+### Recommended build order
+
+1. Sensor + Classifier + Queue (prove the event pipeline with a stub Reasoner that just logs)
+2. Reasoner sync-only (one call per event, no cancel, no gates) — prove payload works end-to-end with Claude
+3. Add HTTP cancel + (α) + (γ) gates
+4. Add Dispatcher + verify-then-act
+5. E2E test: `npm install && npm test`, with a deliberately injected failure
+6. Phase 1: LiteLLM + Haiku fallback
+
+---
+
+## 9. Next step
+
+Ready to set up for implementation. See §8 "recommended build order" as the execution sequence.
