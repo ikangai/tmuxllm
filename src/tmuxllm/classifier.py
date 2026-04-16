@@ -57,11 +57,14 @@ class PatternMatcher:
     def scan(self, text: str) -> list[PatternHit]:
         hits: list[PatternHit] = []
         for p in self._patterns:
-            matches = p.regex.findall(text)
-            if matches:
-                first = matches[0] if isinstance(matches[0], str) else matches[0][0]
-                idx = text.find(first) if first else 0
-                start = max(0, idx - 20)
-                sample = text[start:].splitlines()[0][:120] if text[start:] else ""
-                hits.append(PatternHit(name=p.name, count=len(matches), sample=sample))
+            matches = list(p.regex.finditer(text))
+            if not matches:
+                continue
+            idx = matches[0].start()
+            line_start = text.rfind("\n", 0, idx) + 1  # 0 if no preceding newline
+            line_end = text.find("\n", idx)
+            if line_end == -1:
+                line_end = len(text)
+            sample = text[line_start:line_end][:120]
+            hits.append(PatternHit(name=p.name, count=len(matches), sample=sample))
         return hits

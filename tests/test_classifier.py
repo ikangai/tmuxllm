@@ -87,3 +87,48 @@ def test_matcher_multiple_distinct_patterns():
     hits = m.scan("error: boom\nfatal: kaboom\n")
     names = {h.name for h in hits}
     assert names == {"error", "fatal"}
+
+
+def test_matcher_sample_returns_line_containing_match():
+    """The sample must be the line where the match occurred, not the line before it."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    text = "first line\nsecond line\nline with error: boom here\nlast line"
+    hits = m.scan(text)
+    error_hits = [h for h in hits if h.name == "error"]
+    assert len(error_hits) == 1
+    assert "error: boom here" in error_hits[0].sample
+
+
+def test_matcher_sample_on_final_line_without_trailing_newline():
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    text = "first\nsecond\nerror: final"
+    hits = m.scan(text)
+    error_hits = [h for h in hits if h.name == "error"]
+    assert error_hits[0].sample == "error: final"
+
+
+def test_matcher_sample_uses_first_match_line_when_multiple():
+    """Dedup reports one hit per pattern; the sample should be from the FIRST match."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    text = "error: alpha\nsome text\nerror: beta\nerror: gamma"
+    hits = m.scan(text)
+    error_hits = [h for h in hits if h.name == "error"]
+    assert error_hits[0].count == 3
+    assert "alpha" in error_hits[0].sample
+
+
+def test_matcher_sample_truncated_to_120_chars():
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    long_tail = "x" * 300
+    text = f"padding\nerror: {long_tail}\nmore"
+    hits = m.scan(text)
+    error_hits = [h for h in hits if h.name == "error"]
+    assert len(error_hits[0].sample) == 120
