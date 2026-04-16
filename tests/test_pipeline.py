@@ -1,0 +1,55 @@
+import asyncio
+
+import pytest
+
+from tmuxllm.installer import install_pane_hooks
+from tmuxllm.pipeline import PipelineRunner
+from tmuxllm.state import AgentState
+from tmuxllm.tmux import TmuxClient
+
+pytestmark = pytest.mark.tmux
+
+
+async def test_pipeline_observes_real_cmd(short_tmp, tmux_server, pane_id):
+    t = TmuxClient(socket=tmux_server)
+    sock_path = short_tmp / "agent.sock"
+    await install_pane_hooks(t, pane_id, socket_path=str(sock_path))
+
+    state = AgentState()
+    runner = PipelineRunner(t, pane_id, state, socket_path=str(sock_path))
+
+    task = asyncio.create_task(runner.run())
+    await runner.ready.wait()
+
+    # Drive the pane with a long-enough command for Poller's 100ms tick to
+    # see both CMD_CHANGE (zsh → sleep) and TOOL_STARTED (tpgid changed).
+    await t.send_keys(pane_id, "sleep 1")
+    await t.send_enter(pane_id)
+
+    # Poll for at least one HIGH-tier event to push epoch > 0.
+    deadline = asyncio.get_running_loop().time() + 3.0
+    while asyncio.get_running_loop().time() < deadline:  # noqa: ASYNC110
+        if state.epoch > 0:
+            break
+        await asyncio.sleep(0.05)
+
+    runner.stop()
+    await asyncio.wait_for(task, timeout=3.0)
+
+    assert state.epoch > 0
+    kinds = {ev.kind for ev in state.recent_events()}
+    assert kinds  # at least one event landed
+
+
+async def test_pipeline_stop_is_clean(short_tmp, tmux_server, pane_id):
+    """Starting then stopping immediately must not hang."""
+    t = TmuxClient(socket=tmux_server)
+    sock_path = short_tmp / "agent.sock"
+    await install_pane_hooks(t, pane_id, socket_path=str(sock_path))
+
+    state = AgentState()
+    runner = PipelineRunner(t, pane_id, state, socket_path=str(sock_path))
+    task = asyncio.create_task(runner.run())
+    await runner.ready.wait()
+    runner.stop()
+    await asyncio.wait_for(task, timeout=2.0)
