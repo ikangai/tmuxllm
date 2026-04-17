@@ -11,6 +11,10 @@ class FakeToolCall:
     name: str
     args: dict[str, Any]
 
+    def __post_init__(self) -> None:
+        # Defensive copy: caller mutations must not leak into this call record.
+        self.args = dict(self.args)
+
 
 @dataclass
 class FakeLLM:

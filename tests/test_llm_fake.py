@@ -140,3 +140,11 @@ def test_llm_stream_protocol_is_runtime_checkable():
     from tmuxllm.llm import LiteLLMClient
 
     assert isinstance(LiteLLMClient(model="x"), LLMStream)
+
+
+def test_fake_tool_call_args_is_defensive_copy():
+    """Mutating the source dict after construction must not affect the stored args."""
+    src = {"keys": "ls\r"}
+    call = FakeToolCall(name="send_keys", args=src)
+    src["keys"] = "mutated"
+    assert call.args == {"keys": "ls\r"}
