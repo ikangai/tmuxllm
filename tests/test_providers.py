@@ -53,3 +53,21 @@ def test_load_profile_rejects_unknown_field(tmp_path):
     )
     with pytest.raises(TypeError):
         load_profile(bad)
+
+
+def test_load_profile_rejects_empty_file(tmp_path):
+    from tmuxllm.providers import load_profile
+
+    empty = tmp_path / "empty.yaml"
+    empty.write_text("")
+    with pytest.raises(ValueError, match="empty"):
+        load_profile(empty)
+
+
+def test_load_profile_rejects_non_mapping_yaml(tmp_path):
+    from tmuxllm.providers import load_profile
+
+    bad = tmp_path / "list.yaml"
+    bad.write_text("- item1\n- item2\n")
+    with pytest.raises(ValueError, match="mapping"):
+        load_profile(bad)

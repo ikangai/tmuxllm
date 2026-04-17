@@ -22,4 +22,8 @@ class Profile:
 
 def load_profile(path: str | Path) -> Profile:
     raw = yaml.safe_load(Path(path).read_text())
+    if raw is None:
+        raise ValueError(f"profile at {path} is empty")
+    if not isinstance(raw, dict):
+        raise ValueError(f"profile at {path} must be a mapping, got {type(raw).__name__}")
     return Profile(**raw)
