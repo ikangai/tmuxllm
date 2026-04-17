@@ -1,0 +1,12 @@
+{
+  "name": "broken",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "this-package-does-not-exist-x7q": "1.0.0"
+  }
+}
