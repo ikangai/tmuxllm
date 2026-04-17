@@ -9,3 +9,4 @@ build/
 ~/.tmuxllm/
 .tmuxllm-test-*/
 .DS_Store
+.claude/
