@@ -94,3 +94,61 @@ async def test_reasoner_uses_last_tool_use_when_multiple_yielded():
     r = Reasoner(llm=DoubleLLM(), state=state, build_payload=stub_payload, system_prompt="")
     decision = await r.reason_once()
     assert decision.tool_call.name == "done"
+
+
+async def test_reasoner_serialises_payload_as_json():
+    """Payload must be sent as JSON, not Python repr()."""
+    import json
+
+    captured: dict = {}
+
+    class CapturingLLM:
+        async def stream(self, *, messages, tools):
+            captured["user_content"] = messages[1]["content"]
+            yield {"type": "tool_use", "name": "observe", "input": {}}
+
+    async def payload() -> dict:
+        return {"goal": "x", "opts": None, "on": True}
+
+    state = AgentState()
+    r = Reasoner(
+        llm=CapturingLLM(), state=state, build_payload=payload, system_prompt=""
+    )
+    await r.reason_once()
+    # JSON round-trip succeeds with real JSON; repr() would fail (None vs null).
+    parsed = json.loads(captured["user_content"])
+    assert parsed == {"goal": "x", "opts": None, "on": True}
+
+
+def test_reasoner_requires_llm_stream():
+    """Reasoner must reject non-LLMStream-conforming llm at construction."""
+    import pytest
+
+    state = AgentState()
+
+    class NotAnLLM:
+        pass
+
+    with pytest.raises((TypeError, AssertionError)):
+        Reasoner(
+            llm=NotAnLLM(),  # type: ignore[arg-type]
+            state=state,
+            build_payload=stub_payload,
+            system_prompt="",
+        )
+
+
+async def test_reasoner_rejects_unknown_tool_name():
+    """If LLM hallucinates a tool name not in TOOL_SCHEMAS, fall back to observe."""
+
+    class HallucinatingLLM:
+        async def stream(self, *, messages, tools):
+            yield {"type": "tool_use", "name": "launch_missiles", "input": {"target": "moon"}}
+
+    state = AgentState()
+    r = Reasoner(
+        llm=HallucinatingLLM(), state=state, build_payload=stub_payload, system_prompt=""
+    )
+    decision = await r.reason_once()
+    assert decision.tool_call.name == "observe"
+    assert "launch_missiles" in decision.tool_call.args.get("note", "")
