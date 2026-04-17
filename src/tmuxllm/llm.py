@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -62,5 +63,47 @@ class LiteLLMClient:
             kwargs["timeout"] = self.timeout_s
 
         resp = await litellm.acompletion(**kwargs)
+
+        # LiteLLM emits OpenAI-style streaming chunks even for Anthropic:
+        # tool-call info arrives as `choices[0].delta.tool_calls[].function`
+        # with name + arguments (a streamed JSON string). Accumulate and
+        # re-emit as Anthropic-native {type:tool_use, name, input}.
+        # If the upstream happens to yield dict chunks already (e.g. a test
+        # stub), pass them through unchanged.
+        tool_name: str | None = None
+        tool_args_buf = ""
+
         async for chunk in resp:
-            yield chunk  # caller normalises provider-specific shape
+            if isinstance(chunk, dict):
+                yield chunk
+                continue
+
+            choices = getattr(chunk, "choices", None)
+            if not choices:
+                continue
+            choice = choices[0]
+            delta = getattr(choice, "delta", None)
+
+            if delta is not None:
+                text = getattr(delta, "content", None)
+                if text:
+                    yield {"type": "text_delta", "text": text}
+
+                tool_calls = getattr(delta, "tool_calls", None) or []
+                for tc in tool_calls:
+                    fn = getattr(tc, "function", None)
+                    if fn is None:
+                        continue
+                    if getattr(fn, "name", None):
+                        tool_name = fn.name
+                    if getattr(fn, "arguments", None):
+                        tool_args_buf += fn.arguments
+
+            if getattr(choice, "finish_reason", None) == "tool_calls" and tool_name is not None:
+                try:
+                    parsed = json.loads(tool_args_buf) if tool_args_buf else {}
+                except json.JSONDecodeError:
+                    parsed = {"_raw": tool_args_buf}
+                yield {"type": "tool_use", "name": tool_name, "input": parsed}
+                tool_name = None
+                tool_args_buf = ""

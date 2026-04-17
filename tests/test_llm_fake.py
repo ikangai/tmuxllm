@@ -167,3 +167,88 @@ def test_fake_tool_call_is_alias_of_tool_call():
     from tmuxllm.llm import ToolCall
 
     assert FakeToolCall is ToolCall
+
+
+async def test_litellm_normalizes_openai_style_tool_deltas(monkeypatch):
+    """LiteLLM emits OpenAI-style streaming deltas; LiteLLMClient must accumulate
+    them and yield Anthropic-style {type:tool_use, name, input} chunks that the
+    Reasoner expects."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient
+
+    # Simulate litellm's streaming output: name comes in one delta,
+    # arguments stream in chunks, then a stop event with finish_reason="tool_calls".
+    class Func:
+        def __init__(self, name=None, arguments=None):
+            self.name = name
+            self.arguments = arguments
+
+    class ToolDelta:
+        def __init__(self, index=0, id=None, name=None, arguments=None):
+            self.index = index
+            self.id = id
+            self.function = Func(name, arguments)
+
+    class Delta:
+        def __init__(self, tool_calls=None):
+            self.tool_calls = tool_calls
+
+    class Choice:
+        def __init__(self, delta, finish_reason=None):
+            self.delta = delta
+            self.finish_reason = finish_reason
+
+    class Chunk:
+        def __init__(self, choices):
+            self.choices = choices
+
+    async def fake_acompletion(**kwargs):
+        async def gen():
+            # First chunk: tool call starts, name provided.
+            yield Chunk([Choice(Delta(tool_calls=[ToolDelta(id="t1", name="send_keys")]))])
+            # Second chunk: partial arguments JSON.
+            yield Chunk([Choice(Delta(tool_calls=[ToolDelta(arguments='{"keys":')]))])
+            # Third chunk: remaining arguments.
+            yield Chunk([Choice(Delta(tool_calls=[ToolDelta(arguments=' "ls\\r"}')]))])
+            # Final chunk: finish.
+            yield Chunk([Choice(Delta(tool_calls=None), finish_reason="tool_calls")])
+
+        return gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="anthropic/claude-opus-4-7")
+    chunks = []
+    async for c in client.stream(messages=[], tools=[]):
+        chunks.append(c)
+
+    tool_uses = [c for c in chunks if c.get("type") == "tool_use"]
+    assert len(tool_uses) == 1
+    assert tool_uses[0]["name"] == "send_keys"
+    assert tool_uses[0]["input"] == {"keys": "ls\r"}
+
+
+async def test_litellm_passes_through_native_anthropic_chunks(monkeypatch):
+    """If the upstream already yields Anthropic-native dict chunks (e.g. from
+    a test stub), LiteLLMClient should pass them through unchanged."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient
+
+    async def fake_acompletion(**kwargs):
+        async def gen():
+            yield {"type": "text_delta", "text": "thinking"}
+            yield {"type": "tool_use", "name": "observe", "input": {}}
+
+        return gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="anthropic/claude-opus-4-7")
+    chunks = []
+    async for c in client.stream(messages=[], tools=[]):
+        chunks.append(c)
+
+    # Native-format chunks pass through unchanged.
+    assert {"type": "tool_use", "name": "observe", "input": {}} in chunks
