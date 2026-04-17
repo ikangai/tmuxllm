@@ -94,32 +94,15 @@ async def test_compactor_summarises_when_log_grows():
 async def test_compactor_appends_multiple_batches():
     """Two separate eviction batches should produce two separated lines."""
     state = AgentState()
-    now = time.time()
-    # Old batch
-    state.push(
-        Event(
-            ts=now - 10,
-            tier=Tier.HIGH,
-            kind=Kind.CMD_CHANGE,
-            payload={"to": "alpha"},
-        )
-    )
-    comp = BackgroundCompactor(state, max_age_s=5.0, poll_s=0.01)
+    state.push(Event(ts=1.0, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"to": "alpha"}))
+    # max_age short enough that push_mono goes stale within a poll cycle.
+    comp = BackgroundCompactor(state, max_age_s=0.01, poll_s=0.005)
     task = asyncio.create_task(comp.run())
-    await asyncio.sleep(0.05)
-    first = state.rolling_summary
-    assert "alpha" in first
+    await asyncio.sleep(0.1)
+    assert "alpha" in state.rolling_summary
 
-    # Push another old event; it must trigger another append.
-    state.push(
-        Event(
-            ts=now - 9,
-            tier=Tier.HIGH,
-            kind=Kind.CMD_CHANGE,
-            payload={"to": "beta"},
-        )
-    )
-    await asyncio.sleep(0.05)
+    state.push(Event(ts=2.0, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"to": "beta"}))
+    await asyncio.sleep(0.1)
     comp.stop()
     await asyncio.wait_for(task, timeout=1.0)
     assert "alpha" in state.rolling_summary

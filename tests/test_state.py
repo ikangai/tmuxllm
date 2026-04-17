@@ -51,12 +51,40 @@ async def test_clear_interrupt_does_not_roll_back_epoch():
     assert s.epoch == ep
 
 
-def test_evict_older_than_returns_and_drops():
+def test_evict_older_than_returns_and_drops(monkeypatch):
+    """Eviction uses monotonic push-time, independent of Event.ts."""
+    import tmuxllm.state as state_mod
+
+    now_mono = [0.0]
+    monkeypatch.setattr(state_mod.time, "monotonic", lambda: now_mono[0])
+
     s = AgentState()
-    s.push(mk(Kind.ACTIVITY, Tier.LOW, ts=0.0))
-    s.push(mk(Kind.ACTIVITY, Tier.LOW, ts=10.0))
-    s.push(mk(Kind.ACTIVITY, Tier.LOW, ts=20.0))
-    evicted = list(s.evict_older_than(max_age_s=5.0, now=12.0))
-    # Events older than 12.0 - 5.0 = 7.0 get evicted: ts=0.0 only (10.0 and 20.0 are younger).
-    assert [e.ts for e in evicted] == [0.0]
-    assert [e.ts for e in s.recent_events()] == [10.0, 20.0]
+    now_mono[0] = 0.0
+    s.push(mk(Kind.ACTIVITY, Tier.LOW, ts=100.0))
+    now_mono[0] = 8.0
+    s.push(mk(Kind.ACTIVITY, Tier.LOW, ts=200.0))
+    now_mono[0] = 10.0
+    s.push(mk(Kind.ACTIVITY, Tier.LOW, ts=300.0))
+
+    now_mono[0] = 12.0
+    evicted = list(s.evict_older_than(max_age_s=5.0))
+    # Only the event pushed at mono=0.0 is >5s old (age=12.0).
+    # The ones at mono=8.0 (age=4.0) and mono=10.0 (age=2.0) stay.
+    assert [e.ts for e in evicted] == [100.0]
+    assert [e.ts for e in s.recent_events()] == [200.0, 300.0]
+
+
+def test_evict_unaffected_by_wallclock_jump(monkeypatch):
+    """Wall-clock going backward (NTP resync) must NOT prevent eviction."""
+    import tmuxllm.state as state_mod
+
+    mono = [0.0]
+    monkeypatch.setattr(state_mod.time, "monotonic", lambda: mono[0])
+
+    s = AgentState()
+    mono[0] = 0.0
+    s.push(mk(Kind.ACTIVITY, Tier.LOW, ts=1_000_000_000.0))
+    # Even if Event.ts were misleading, monotonic time advances.
+    mono[0] = 10.0
+    evicted = list(s.evict_older_than(max_age_s=5.0))
+    assert len(evicted) == 1

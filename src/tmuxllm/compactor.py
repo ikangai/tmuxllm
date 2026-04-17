@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -48,8 +47,7 @@ class BackgroundCompactor:
 
     async def run(self) -> None:
         while not self._stop.is_set():
-            now = time.time()
-            evicted = list(self.state.evict_older_than(self.max_age_s, now))
+            evicted = list(self.state.evict_older_than(self.max_age_s))
             if evicted:
                 added = compact_spans(evicted)
                 if added:
