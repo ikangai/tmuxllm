@@ -28,9 +28,9 @@ async def build_rich_payload(
     state: AgentState,
     action_history: list[ActionRecord],
     goal: str,
-    scrollback_lines: int = 200,
+    scrollback_lines: int = 2_000,
     max_rolling_summary_chars: int = 16_000,
-    max_scrollback_chars: int = 16_000,
+    max_scrollback_chars: int = 65_536,
 ) -> dict[str, Any]:
     """Materialise the 3-layer Rich observation payload for the reasoner.
 
