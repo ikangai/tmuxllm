@@ -71,3 +71,72 @@ def test_litellm_client_exists_with_stream_method():
     client = LiteLLMClient(model="anthropic/claude-opus-4-7")
     assert hasattr(client, "stream")
     assert callable(client.stream)
+
+
+async def test_litellm_passes_raw_anthropic_tools(monkeypatch):
+    """Tools must be forwarded in native Anthropic format (with input_schema),
+    NOT wrapped in OpenAI `{"type":"function","function":...}` shape.
+    LiteLLM's Anthropic handler silently drops schemas if wrapped with the
+    wrong key (expects `parameters`, we use `input_schema`)."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient
+
+    captured: dict = {}
+
+    async def fake_acompletion(**kwargs):
+        captured.update(kwargs)
+
+        async def empty_gen():
+            if False:
+                yield None
+
+        return empty_gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="anthropic/claude-opus-4-7")
+    my_tools = [{"name": "send_keys", "description": "x", "input_schema": {"type": "object"}}]
+    async for _ in client.stream(messages=[{"role": "user", "content": "hi"}], tools=my_tools):
+        pass
+
+    # No OpenAI-style wrapping: litellm must see the raw Anthropic schema.
+    assert captured["tools"] == my_tools
+
+
+async def test_litellm_timeout_propagated(monkeypatch):
+    """timeout_s must be forwarded to litellm.acompletion as `timeout`."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient
+
+    captured: dict = {}
+
+    async def fake_acompletion(**kwargs):
+        captured.update(kwargs)
+
+        async def empty_gen():
+            if False:
+                yield None
+
+        return empty_gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="anthropic/claude-opus-4-7", timeout_s=30.0)
+    async for _ in client.stream(messages=[], tools=[]):
+        pass
+
+    assert captured.get("timeout") == 30.0
+
+
+def test_llm_stream_protocol_is_runtime_checkable():
+    """LLMStream must be runtime_checkable so consumers can validate duck-types."""
+    from tmuxllm.llm import LLMStream
+    from tmuxllm.testing import FakeLLM
+
+    assert isinstance(FakeLLM(responses=[]), LLMStream)
+
+    from tmuxllm.llm import LiteLLMClient
+
+    assert isinstance(LiteLLMClient(model="x"), LLMStream)
