@@ -275,3 +275,38 @@ async def test_reason_once_cancellable_returns_none_on_interrupt():
     await bump_task
     assert result is None
     assert llm.was_cancelled
+
+
+async def test_reason_once_cancellable_prefers_consume_when_both_done(monkeypatch):
+    """If both consume and watch appear in asyncio.wait's done set (scheduler
+    race), consume's Decision must win over returning None."""
+    import tmuxllm.reasoner as reasoner_mod
+
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+
+    async def racy_payload():
+        # Bump epoch during build → watch will exit immediately once started.
+        state.push(Event(ts=1, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={}))
+        return {"goal": "x"}
+
+    llm = FakeLLM(responses=[FakeToolCall(name="wait", args={})])
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=racy_payload,
+        system_prompt="",
+        settling_window_s=0.01,
+    )
+
+    # Force BOTH tasks into `done` by waiting for ALL_COMPLETED.
+    real_wait = asyncio.wait
+
+    async def wait_all(tasks, **_kwargs):
+        return await real_wait(tasks, return_when=asyncio.ALL_COMPLETED)
+
+    monkeypatch.setattr(reasoner_mod.asyncio, "wait", wait_all)
+
+    decision = await r.reason_once_cancellable()
+    assert decision is not None, "both-done race should prefer consume's Decision"
+    assert decision.tool_call.name == "wait"

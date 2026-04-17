@@ -84,13 +84,15 @@ class Reasoner:
                 tool_call = self._resolve_tool(chunk, tool_call)
 
         async def watch_interrupt() -> None:
-            # Fires when state.push sets interrupt for a newer epoch.
-            while True:
-                await self.state.interrupt.wait()
-                if self.state.epoch > reasoning_epoch:
-                    return
-                # Same-epoch set — shouldn't happen but be defensive.
-                await asyncio.sleep(0.01)
+            """Return when a HIGH event lands for a newer epoch.
+
+            state.push is the only caller of state.interrupt.set, and it bumps
+            epoch before setting — so a set flag always implies epoch advanced.
+            One wait is enough; no re-check loop needed.
+            """
+            if self.state.epoch > reasoning_epoch:
+                return
+            await self.state.interrupt.wait()
 
         consume_task = asyncio.create_task(consume())
         watch_task = asyncio.create_task(watch_interrupt())
@@ -108,17 +110,16 @@ class Reasoner:
             except asyncio.CancelledError:
                 pass
 
-        if watch_task in done:
-            # Interrupt fired → consume was cancelled by the teardown above.
-            return None
-
-        # consume_task finished first (stream ended normally). Surface any error.
-        if exc := consume_task.exception():
-            raise exc
-
-        if tool_call is None:
-            tool_call = ToolCall(name="observe", args={"note": "no tool selected"})
-        return Decision(tool_call=tool_call, reasoning_epoch=reasoning_epoch)
+        # Priority: if consume completed (normally or with error), use it —
+        # even if watch also completed in the same scheduling tick. Otherwise
+        # only watch completed, which means we cancelled consume above.
+        if consume_task in done:
+            if exc := consume_task.exception():
+                raise exc
+            if tool_call is None:
+                tool_call = ToolCall(name="observe", args={"note": "no tool selected"})
+            return Decision(tool_call=tool_call, reasoning_epoch=reasoning_epoch)
+        return None
 
     async def reason_loop(
         self,
