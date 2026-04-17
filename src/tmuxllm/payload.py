@@ -28,8 +28,14 @@ async def build_rich_payload(
     action_history: list[ActionRecord],
     goal: str,
     scrollback_lines: int = 200,
+    max_rolling_summary_chars: int = 16_000,
+    max_scrollback_chars: int = 16_000,
 ) -> dict[str, Any]:
-    """Materialise the 3-layer Rich observation payload for the reasoner."""
+    """Materialise the 3-layer Rich observation payload for the reasoner.
+
+    Text fields are tail-truncated to keep payload size bounded; the tail
+    (most-recent content) is retained.
+    """
     if scrollback_lines < 0:
         raise ValueError(f"scrollback_lines must be >= 0, got {scrollback_lines}")
 
@@ -39,7 +45,7 @@ async def build_rich_payload(
 
     payload = {
         "goal": goal,
-        "rolling_summary": state.rolling_summary,
+        "rolling_summary": state.rolling_summary[-max_rolling_summary_chars:],
         "recent_events": [
             {"ts": e.ts, "tier": e.tier.value, "kind": e.kind.value, "payload": e.payload}
             for e in state.recent_events()
@@ -47,7 +53,7 @@ async def build_rich_payload(
         "current_observation": {
             "epoch": state.epoch,
             "visible": visible,
-            "scrollback": scrollback,
+            "scrollback": scrollback[-max_scrollback_chars:],
             "current_command": cmd,
         },
         "action_history": [

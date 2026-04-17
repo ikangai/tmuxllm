@@ -120,3 +120,43 @@ async def test_payload_raises_when_event_payload_not_json_safe(tmux_server, pane
     state.push(Event(ts=1.0, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"obj": Weird()}))
     with pytest.raises(PayloadValidationError):
         await build_rich_payload(tmux=t, pane=pane_id, state=state, action_history=[], goal="x")
+
+
+async def test_payload_truncates_long_rolling_summary(tmux_server, pane_id):
+    """Payload caps rolling_summary to keep context-window usage bounded."""
+    t = TmuxClient(socket=tmux_server)
+    state = AgentState()
+    state.rolling_summary = "A" * 100_000  # 100K chars
+    payload = await build_rich_payload(
+        tmux=t,
+        pane=pane_id,
+        state=state,
+        action_history=[],
+        goal="x",
+        max_rolling_summary_chars=16_000,
+    )
+    assert len(payload["rolling_summary"]) == 16_000
+    # The tail (most recent content) should be preserved.
+    assert payload["rolling_summary"].endswith("A" * 100)
+
+
+async def test_payload_truncates_long_scrollback(tmux_server, pane_id):
+    """Scrollback is tail-truncated to keep payloads under control."""
+    from unittest.mock import AsyncMock
+
+    t = TmuxClient(socket=tmux_server)
+    # Force capture_pane to return a huge string.
+    huge = "Z" * 100_000
+    t.capture_pane = AsyncMock(return_value=huge)
+    t.current_command = AsyncMock(return_value="zsh")
+
+    payload = await build_rich_payload(
+        tmux=t,
+        pane=pane_id,
+        state=AgentState(),
+        action_history=[],
+        goal="x",
+        max_scrollback_chars=16_000,
+    )
+    assert len(payload["current_observation"]["scrollback"]) == 16_000
+    assert payload["current_observation"]["scrollback"].endswith("Z" * 100)
