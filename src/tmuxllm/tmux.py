@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
 
 class TmuxError(RuntimeError):
@@ -33,6 +34,10 @@ class TmuxError(RuntimeError):
 class TmuxClient:
     socket: str | None = None  # None → default tmux socket
     default_timeout_s: float = 10.0
+    # Directory where per-pane retention logs live. Kept as a plain attribute so
+    # callers (tests, agent setup) can override the location.
+    log_dir: Path = field(default_factory=lambda: Path("/tmp"))
+    _logged_panes: set[str] = field(default_factory=set, init=False, repr=False)
 
     def _argv(self, *args: str) -> list[str]:
         base = ["tmux"]
@@ -65,12 +70,37 @@ class TmuxClient:
         return out.decode()
 
     async def capture_pane(self, pane: str, *, scrollback: int = 0, ansi: bool = False) -> str:
+        await self.ensure_pane_log(pane)
         args = ["capture-pane", "-p", "-t", pane]
         if ansi:
             args.append("-e")
         if scrollback:
             args += ["-S", f"-{scrollback}"]
         return await self._run(*args)
+
+    def pane_log_path(self, pane: str) -> Path:
+        sock = self.socket or "default"
+        # tmux interprets `%` in pipe-pane shell-command as a format-string prefix,
+        # which would consume pane ids like "%0". Swap them out of the path.
+        safe_pane = pane.replace("/", "_").replace("%", "pct")
+        return self.log_dir / f"tmuxllm-panelog-{sock}-{safe_pane}.log"
+
+    async def ensure_pane_log(self, pane: str) -> Path:
+        """Idempotently enable pipe-pane retention for `pane`. Returns the log path.
+
+        Alt-screen TUIs (less, vim, htop) overwrite the visible screen and their
+        content is not in tmux scrollback after exit. Routing every byte through
+        `pipe-pane` to a persistent log gives the reasoner a faithful history.
+        """
+        path = self.pane_log_path(pane)
+        if pane in self._logged_panes:
+            return path
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        # `pipe-pane -o` toggles: use unconditionally-on form `-O` is not portable,
+        # so we track "already enabled" ourselves.
+        await self._run("pipe-pane", "-t", pane, f"cat >> {path}")
+        self._logged_panes.add(pane)
+        return path
 
     async def current_command(self, pane: str) -> str:
         return (
@@ -84,12 +114,15 @@ class TmuxClient:
         return (await self._run("display-message", "-p", "-t", pane, "#{pane_tty}")).strip()
 
     async def send_keys(self, pane: str, text: str) -> None:
+        await self.ensure_pane_log(pane)
         await self._run("send-keys", "-l", "-t", pane, text)
 
     async def send_enter(self, pane: str) -> None:
+        await self.ensure_pane_log(pane)
         await self._run("send-keys", "-t", pane, "Enter")
 
     async def send_named_key(self, pane: str, key: str) -> None:
+        await self.ensure_pane_log(pane)
         await self._run("send-keys", "-t", pane, key)
 
     async def set_hook(self, pane: str, hook: str, command: str) -> None:

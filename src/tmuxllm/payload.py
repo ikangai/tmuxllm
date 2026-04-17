@@ -13,6 +13,21 @@ class PayloadValidationError(ValueError):
     """Raised when build_rich_payload produces a payload that cannot be JSON-serialised."""
 
 
+def _read_pane_log_tail(tmux: TmuxClient, pane: str, max_chars: int) -> str:
+    # Gracefully skip retention when the tmux stand-in is a minimal duck type
+    # (test fakes, adapters that don't set up pipe-pane).
+    get_path = getattr(tmux, "pane_log_path", None)
+    if get_path is None:
+        return ""
+    try:
+        data = get_path(pane).read_bytes()
+    except FileNotFoundError:
+        return ""
+    if len(data) > max_chars:
+        data = data[-max_chars:]
+    return data.decode(errors="replace")
+
+
 @dataclass(frozen=True)
 class ActionRecord:
     ts: float
@@ -31,6 +46,7 @@ async def build_rich_payload(
     scrollback_lines: int = 2_000,
     max_rolling_summary_chars: int = 16_000,
     max_scrollback_chars: int = 65_536,
+    max_pane_log_chars: int = 65_536,
 ) -> dict[str, Any]:
     """Materialise the 3-layer Rich observation payload for the reasoner.
 
@@ -53,6 +69,11 @@ async def build_rich_payload(
         tmux.current_command(pane),
     )
 
+    # Read the pane retention log (pipe-pane sink). This is the authoritative
+    # "pane is history" fallback — captures alt-screen TUI output that tmux's
+    # own scrollback loses on TUI exit.
+    pane_log = _read_pane_log_tail(tmux, pane, max_pane_log_chars)
+
     payload = {
         "goal": goal,
         "rolling_summary": rolling[-max_rolling_summary_chars:],
@@ -64,6 +85,7 @@ async def build_rich_payload(
             "epoch": epoch,
             "visible": visible,
             "scrollback": scrollback[-max_scrollback_chars:],
+            "pane_log": pane_log,
             "current_command": cmd,
         },
         "action_history": [
