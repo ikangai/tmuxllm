@@ -1,8 +1,23 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
+
+
+@dataclass
+class ToolCall:
+    """A tool invocation produced by the LLM. Canonical shape used across
+    the Reasoner, Dispatcher, and test doubles. Args are exposed as a
+    read-only view to prevent accidental mutation after construction."""
+
+    name: str
+    args: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        # Defensive copy + read-only view so downstream code can't mutate.
+        self.args = MappingProxyType(dict(self.args))
 
 
 @runtime_checkable

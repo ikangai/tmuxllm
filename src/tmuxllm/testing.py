@@ -3,17 +3,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any
 
+from .llm import ToolCall
 
-@dataclass
-class FakeToolCall:
-    name: str
-    args: dict[str, Any]
-
-    def __post_init__(self) -> None:
-        # Defensive copy: caller mutations must not leak into this call record.
-        self.args = dict(self.args)
+# Backward-compat alias. Production code should use ToolCall directly.
+FakeToolCall = ToolCall
 
 
 @dataclass
@@ -21,9 +15,9 @@ class FakeLLM:
     """Controllable LLM stand-in for tests. Each call to .stream consumes one
     response; the yielded chunks mimic a streaming tool-use completion."""
 
-    responses: list[FakeToolCall]
+    responses: list[ToolCall]
     delay_s: float = 0.0
-    last_tool_call: FakeToolCall | None = field(init=False, default=None)
+    last_tool_call: ToolCall | None = field(init=False, default=None)
     was_cancelled: bool = field(init=False, default=False)
     _idx: int = field(init=False, default=0)
 
@@ -36,7 +30,8 @@ class FakeLLM:
             yield {"type": "text_delta", "text": "thinking..."}
             if self.delay_s:
                 await asyncio.sleep(self.delay_s)
-            yield {"type": "tool_use", "name": call.name, "input": call.args}
+            # Convert MappingProxyType back to dict for the chunk shape.
+            yield {"type": "tool_use", "name": call.name, "input": dict(call.args)}
             self.last_tool_call = call
         except asyncio.CancelledError:
             self.was_cancelled = True

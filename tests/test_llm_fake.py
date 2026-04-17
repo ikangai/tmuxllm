@@ -148,3 +148,22 @@ def test_fake_tool_call_args_is_defensive_copy():
     call = FakeToolCall(name="send_keys", args=src)
     src["keys"] = "mutated"
     assert call.args == {"keys": "ls\r"}
+
+
+def test_tool_call_args_are_read_only():
+    """External mutation of the returned args view must fail (immutable)."""
+    import pytest
+
+    from tmuxllm.llm import ToolCall
+
+    call = ToolCall(name="send_keys", args={"keys": "ls\r"})
+    with pytest.raises(TypeError):
+        call.args["keys"] = "mutated"  # type: ignore[index]
+    assert call.args["keys"] == "ls\r"
+
+
+def test_fake_tool_call_is_alias_of_tool_call():
+    """FakeToolCall is kept as a backward-compatible alias of ToolCall."""
+    from tmuxllm.llm import ToolCall
+
+    assert FakeToolCall is ToolCall
