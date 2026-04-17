@@ -8,6 +8,13 @@ from typing import Any
 from .state import AgentState
 from .tmux import TmuxClient
 
+# Capture depth defaults. The pane is the session history — defaults are sized
+# to retain a typical noisy CLI run (build/test log ~500-1000 lines) without
+# overflowing a small LLM context window.
+DEFAULT_SCROLLBACK_LINES = 2_000
+DEFAULT_MAX_ROLLING_SUMMARY_CHARS = 16_000
+DEFAULT_MAX_SCROLLBACK_CHARS = 65_536
+
 
 class PayloadValidationError(ValueError):
     """Raised when build_rich_payload produces a payload that cannot be JSON-serialised."""
@@ -28,9 +35,9 @@ async def build_rich_payload(
     state: AgentState,
     action_history: list[ActionRecord],
     goal: str,
-    scrollback_lines: int = 2_000,
-    max_rolling_summary_chars: int = 16_000,
-    max_scrollback_chars: int = 65_536,
+    scrollback_lines: int = DEFAULT_SCROLLBACK_LINES,
+    max_rolling_summary_chars: int = DEFAULT_MAX_ROLLING_SUMMARY_CHARS,
+    max_scrollback_chars: int = DEFAULT_MAX_SCROLLBACK_CHARS,
 ) -> dict[str, Any]:
     """Materialise the 3-layer Rich observation payload for the reasoner.
 
