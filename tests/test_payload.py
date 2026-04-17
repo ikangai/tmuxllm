@@ -91,3 +91,36 @@ async def test_payload_scrollback_lines_honored(tmux_server, pane_id):
     )
     # scrollback should be at least as long as visible (same or more lines captured).
     assert isinstance(payload["current_observation"]["scrollback"], str)
+
+
+async def test_payload_rejects_negative_scrollback_lines(tmux_server, pane_id):
+    from tmuxllm.payload import build_rich_payload
+
+    t = TmuxClient(socket=tmux_server)
+    with pytest.raises(ValueError, match="scrollback_lines"):
+        await build_rich_payload(
+            tmux=t,
+            pane=pane_id,
+            state=AgentState(),
+            action_history=[],
+            goal="x",
+            scrollback_lines=-1,
+        )
+
+
+async def test_payload_raises_when_event_payload_not_json_safe(tmux_server, pane_id):
+    """Event.payload values must be JSON-safe; anything else is a programming error."""
+    from tmuxllm.payload import PayloadValidationError, build_rich_payload
+
+    class Weird:
+        pass
+
+    t = TmuxClient(socket=tmux_server)
+    state = AgentState()
+    state.push(
+        Event(ts=1.0, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"obj": Weird()})
+    )
+    with pytest.raises(PayloadValidationError):
+        await build_rich_payload(
+            tmux=t, pane=pane_id, state=state, action_history=[], goal="x"
+        )

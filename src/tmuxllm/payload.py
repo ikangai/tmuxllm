@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
 from .state import AgentState
 from .tmux import TmuxClient
+
+
+class PayloadValidationError(ValueError):
+    """Raised when build_rich_payload produces a payload that cannot be JSON-serialised."""
 
 
 @dataclass(frozen=True)
@@ -25,11 +30,14 @@ async def build_rich_payload(
     scrollback_lines: int = 200,
 ) -> dict[str, Any]:
     """Materialise the 3-layer Rich observation payload for the reasoner."""
+    if scrollback_lines < 0:
+        raise ValueError(f"scrollback_lines must be >= 0, got {scrollback_lines}")
+
     visible = await tmux.capture_pane(pane, ansi=True)
     scrollback = await tmux.capture_pane(pane, scrollback=scrollback_lines)
     cmd = await tmux.current_command(pane)
 
-    return {
+    payload = {
         "goal": goal,
         "rolling_summary": state.rolling_summary,
         "recent_events": [
@@ -47,3 +55,11 @@ async def build_rich_payload(
             for a in action_history[-5:]
         ],
     }
+
+    # Guard the LiteLLM boundary: the payload must be JSON-serialisable.
+    try:
+        json.dumps(payload)
+    except TypeError as e:
+        raise PayloadValidationError(f"payload contains non-JSON-safe value: {e}") from e
+
+    return payload
