@@ -10,3 +10,4 @@ build/
 .tmuxllm-test-*/
 .DS_Store
 .claude/
+autoresearch-results.tsv
