@@ -62,3 +62,11 @@ async def test_settling_leaves_interrupt_cleared_on_return():
     interrupt = asyncio.Event()
     await wait_for_settling(interrupt, window_s=0.02)
     assert not interrupt.is_set()
+
+
+async def test_settling_rejects_negative_window():
+    import pytest
+
+    interrupt = asyncio.Event()
+    with pytest.raises(ValueError, match="window_s"):
+        await wait_for_settling(interrupt, window_s=-0.1)

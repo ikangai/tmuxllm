@@ -10,10 +10,13 @@ async def wait_for_settling(interrupt: asyncio.Event, window_s: float) -> None:
     within that window, the wait restarts from zero. Returns with the flag
     in the cleared state.
     """
+    if window_s < 0:
+        raise ValueError(f"window_s must be >= 0, got {window_s}")
     while True:
         interrupt.clear()
         try:
             await asyncio.wait_for(interrupt.wait(), timeout=window_s)
         except TimeoutError:
-            interrupt.clear()
+            # Flag is already cleared by the loop-top clear; nothing set it
+            # during this quiet window, so return straight away.
             return
