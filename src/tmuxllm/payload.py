@@ -34,8 +34,18 @@ async def build_rich_payload(
 ) -> dict[str, Any]:
     """Materialise the 3-layer Rich observation payload for the reasoner.
 
+    The pane IS the session history: scrollback depth (``scrollback_lines``)
+    and char cap (``max_scrollback_chars``) default to values that cover a
+    typical noisy CLI session — 2000 lines / 64K chars. Raise them for busier
+    agents; lower them only if the model context is constrained.
+
     Text fields are tail-truncated to keep payload size bounded; the tail
     (most-recent content) is retained.
+
+    Known limitation: alt-screen TUIs (``less``, ``vim``, ``htop``) overwrite
+    the visible pane and their content is not in tmux scrollback after exit.
+    Recovering that content requires active retention (e.g. ``pipe-pane``)
+    which is outside this function's scope.
     """
     if scrollback_lines < 0:
         raise ValueError(f"scrollback_lines must be >= 0, got {scrollback_lines}")
