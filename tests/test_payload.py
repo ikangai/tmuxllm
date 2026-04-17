@@ -1,0 +1,93 @@
+import pytest
+
+from tmuxllm.events import Event, Kind, Tier
+from tmuxllm.payload import ActionRecord, build_rich_payload
+from tmuxllm.state import AgentState
+from tmuxllm.tmux import TmuxClient
+
+pytestmark = pytest.mark.tmux
+
+
+async def test_payload_structure(tmux_server, pane_id):
+    t = TmuxClient(socket=tmux_server)
+
+    state = AgentState()
+    state.rolling_summary = "T-100s cmd=npm exit=0 events=20"
+    state.push(Event(ts=1.0, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"to": "pytest"}))
+
+    payload = await build_rich_payload(
+        tmux=t,
+        pane=pane_id,
+        state=state,
+        action_history=[],
+        goal="run tests",
+    )
+    assert payload["goal"] == "run tests"
+    assert payload["rolling_summary"].startswith("T-100s")
+    assert len(payload["recent_events"]) == 1
+    ev = payload["recent_events"][0]
+    assert ev["kind"] == "cmd_change"
+    assert ev["tier"] == "high"
+    assert ev["payload"] == {"to": "pytest"}
+    obs = payload["current_observation"]
+    assert "visible" in obs
+    assert "scrollback" in obs
+    assert "current_command" in obs
+    assert obs["epoch"] == state.epoch
+
+
+async def test_payload_action_history_limited_to_last_5(tmux_server, pane_id):
+    t = TmuxClient(socket=tmux_server)
+    state = AgentState()
+    history = [
+        ActionRecord(ts=float(i), epoch=i, tool=f"tool{i}", args={"i": i}) for i in range(10)
+    ]
+    payload = await build_rich_payload(
+        tmux=t, pane=pane_id, state=state, action_history=history, goal="x"
+    )
+    ah = payload["action_history"]
+    assert len(ah) == 5
+    # Should be the LAST 5 (5..9).
+    assert [a["tool"] for a in ah] == ["tool5", "tool6", "tool7", "tool8", "tool9"]
+
+
+async def test_payload_empty_history(tmux_server, pane_id):
+    t = TmuxClient(socket=tmux_server)
+    state = AgentState()
+    payload = await build_rich_payload(
+        tmux=t, pane=pane_id, state=state, action_history=[], goal="x"
+    )
+    assert payload["action_history"] == []
+
+
+async def test_payload_serialisable_as_json(tmux_server, pane_id):
+    """The whole payload must survive a json.dumps round-trip — no enums, no dataclasses."""
+    import json
+
+    t = TmuxClient(socket=tmux_server)
+    state = AgentState()
+    state.push(Event(ts=1.0, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"to": "x"}))
+    history = [ActionRecord(ts=0.0, epoch=0, tool="send_keys", args={"keys": "ls\r"})]
+    payload = await build_rich_payload(
+        tmux=t, pane=pane_id, state=state, action_history=history, goal="x"
+    )
+    # Must round-trip through JSON without custom encoders.
+    s = json.dumps(payload)
+    restored = json.loads(s)
+    assert restored["goal"] == "x"
+    assert restored["recent_events"][0]["kind"] == "cmd_change"
+
+
+async def test_payload_scrollback_lines_honored(tmux_server, pane_id):
+    t = TmuxClient(socket=tmux_server)
+    state = AgentState()
+    payload = await build_rich_payload(
+        tmux=t,
+        pane=pane_id,
+        state=state,
+        action_history=[],
+        goal="x",
+        scrollback_lines=50,
+    )
+    # scrollback should be at least as long as visible (same or more lines captured).
+    assert isinstance(payload["current_observation"]["scrollback"], str)

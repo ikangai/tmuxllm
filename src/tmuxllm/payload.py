@@ -1,0 +1,49 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from .state import AgentState
+from .tmux import TmuxClient
+
+
+@dataclass(frozen=True)
+class ActionRecord:
+    ts: float
+    epoch: int
+    tool: str
+    args: dict[str, Any]
+
+
+async def build_rich_payload(
+    *,
+    tmux: TmuxClient,
+    pane: str,
+    state: AgentState,
+    action_history: list[ActionRecord],
+    goal: str,
+    scrollback_lines: int = 200,
+) -> dict[str, Any]:
+    """Materialise the 3-layer Rich observation payload for the reasoner."""
+    visible = await tmux.capture_pane(pane, ansi=True)
+    scrollback = await tmux.capture_pane(pane, scrollback=scrollback_lines)
+    cmd = await tmux.current_command(pane)
+
+    return {
+        "goal": goal,
+        "rolling_summary": state.rolling_summary,
+        "recent_events": [
+            {"ts": e.ts, "tier": e.tier.value, "kind": e.kind.value, "payload": e.payload}
+            for e in state.recent_events()
+        ],
+        "current_observation": {
+            "epoch": state.epoch,
+            "visible": visible,
+            "scrollback": scrollback,
+            "current_command": cmd,
+        },
+        "action_history": [
+            {"ts": a.ts, "epoch": a.epoch, "tool": a.tool, "args": a.args}
+            for a in action_history[-5:]
+        ],
+    }
