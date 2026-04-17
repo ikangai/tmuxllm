@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal as _signal
 from dataclasses import dataclass
@@ -30,23 +31,35 @@ class Dispatcher:
     state: AgentState
     executor: PaneExecutor
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.executor, PaneExecutor):
+            raise TypeError(
+                "executor must implement the PaneExecutor protocol, got "
+                f"{type(self.executor).__name__}"
+            )
+
     async def submit(self, decision: Decision) -> DispatchResult:
         if self.state.epoch > decision.reasoning_epoch:
             return DispatchResult.STALE
         tc = decision.tool_call
-        match tc.name:
-            case "send_keys":
-                await self.executor.send_keys(tc.args["keys"])
-                return DispatchResult.EXECUTED
-            case "send_signal":
-                await self.executor.send_signal(tc.args["signal"])
-                return DispatchResult.EXECUTED
-            case "wait" | "observe":
-                return DispatchResult.EXECUTED
-            case "done":
-                return DispatchResult.DONE
-            case _:
-                return DispatchResult.UNKNOWN_TOOL
+        try:
+            match tc.name:
+                case "send_keys":
+                    await self.executor.send_keys(tc.args["keys"])
+                    return DispatchResult.EXECUTED
+                case "send_signal":
+                    await self.executor.send_signal(tc.args["signal"])
+                    return DispatchResult.EXECUTED
+                case "wait" | "observe":
+                    return DispatchResult.EXECUTED
+                case "done":
+                    return DispatchResult.DONE
+                case _:
+                    return DispatchResult.UNKNOWN_TOOL
+        except KeyError:
+            # Malformed args (missing required field). Treat as unroutable
+            # rather than crashing the loop; the reasoner will re-try.
+            return DispatchResult.UNKNOWN_TOOL
 
 
 @dataclass
@@ -86,7 +99,13 @@ class TmuxPaneExecutor:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, _ = await proc.communicate()
+        try:
+            out, _ = await proc.communicate()
+        except asyncio.CancelledError:
+            proc.kill()
+            with contextlib.suppress(ProcessLookupError):
+                await proc.wait()
+            raise
         for line in out.decode().splitlines():
             try:
                 return int(line.strip())
@@ -95,10 +114,20 @@ class TmuxPaneExecutor:
         return -1
 
     async def send_signal(self, sig: str) -> None:
+        # Validate signal name up front so a bogus "FOO" (or a name that
+        # resolves to a non-int attribute of `signal` like a helper function)
+        # short-circuits before we shell out to `ps`.
+        signum = getattr(_signal, sig, None)
+        if not isinstance(signum, int):
+            return
         tty = await self.tmux.pane_tty(self.pane)
         tpgid = await self._read_tpgid(tty)
-        # -1 means the read failed; don't signal blindly.
-        if tpgid == -1 or tpgid == self.shell_pid:
+        # tpgid <= 0 covers the -1 read-failure sentinel and the special
+        # killpg(0, ...) "signal caller's pgroup" / killpg(-1, ...) "broadcast"
+        # cases — both disastrous in an agent loop.
+        if tpgid <= 0 or tpgid == self.shell_pid:
             return
-        signum = getattr(_signal, sig)
-        os.killpg(tpgid, signum)
+        # Process can exit between the tpgid read and the killpg; swallow the
+        # resulting ESRCH rather than crashing the dispatch loop.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(tpgid, signum)

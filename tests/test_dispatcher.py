@@ -108,6 +108,62 @@ async def test_dispatcher_unknown_tool_returns_unknown_tool():
     assert stub.calls == []
 
 
+async def test_dispatcher_stale_done_returns_stale_not_done():
+    """Stale-epoch check must fire BEFORE tool routing — even for `done`, so a
+    done-decision built on old state gets re-reasoned instead of terminating."""
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    stub = StubExec()
+    d = Dispatcher(state=state, executor=stub)
+
+    decision = Decision(
+        tool_call=FakeToolCall("done", {"summary": "ok", "exit_status": "success"}),
+        reasoning_epoch=state.epoch - 1,
+    )
+    result = await d.submit(decision)
+    assert result is DispatchResult.STALE
+
+
+async def test_dispatcher_send_keys_missing_arg_returns_unknown_tool():
+    """Malformed tool args (missing `keys`) must not crash the loop."""
+    state = AgentState()
+    stub = StubExec()
+    d = Dispatcher(state=state, executor=stub)
+
+    decision = Decision(
+        tool_call=FakeToolCall("send_keys", {}),
+        reasoning_epoch=state.epoch,
+    )
+    result = await d.submit(decision)
+    assert result is DispatchResult.UNKNOWN_TOOL
+    assert stub.calls == []
+
+
+async def test_dispatcher_send_signal_missing_arg_returns_unknown_tool():
+    state = AgentState()
+    stub = StubExec()
+    d = Dispatcher(state=state, executor=stub)
+
+    decision = Decision(
+        tool_call=FakeToolCall("send_signal", {}),
+        reasoning_epoch=state.epoch,
+    )
+    result = await d.submit(decision)
+    assert result is DispatchResult.UNKNOWN_TOOL
+    assert stub.calls == []
+
+
+def test_dispatcher_requires_pane_executor():
+    """Non-PaneExecutor-conforming executor must be rejected at construction."""
+    state = AgentState()
+
+    class NotAnExecutor:
+        pass
+
+    with pytest.raises(TypeError, match="PaneExecutor"):
+        Dispatcher(state=state, executor=NotAnExecutor())  # type: ignore[arg-type]
+
+
 # --- TmuxPaneExecutor (real tmux) ---
 
 
@@ -155,6 +211,38 @@ async def test_tmux_executor_send_keys_without_enter_is_literal(tmux_server, pan
     # exactly "unrun" (no "echo " prefix on it).
     lines = [ln.strip() for ln in text.splitlines()]
     assert "unrun" not in lines, "command should not have executed without Enter"
+
+
+@pytest.mark.tmux
+async def test_tmux_executor_send_signal_ignores_unknown_signal_name(tmux_server, pane_id):
+    """A bogus signal name must no-op, not raise AttributeError or TypeError
+    (e.g. `sig="signal"` would resolve to the signal module's `signal` function)."""
+    t = TmuxClient(socket=tmux_server)
+    exe = TmuxPaneExecutor(tmux=t, pane=pane_id, shell_pid=await t.pane_pid(pane_id))
+    await exe.send_signal("NOT_A_SIGNAL")  # must not raise
+    await exe.send_signal("signal")  # resolves to a function, not an int
+
+
+@pytest.mark.tmux
+async def test_tmux_executor_send_signal_tolerates_proc_exit(tmux_server, pane_id, monkeypatch):
+    """If the foreground process exits between the tpgid read and the killpg
+    call, ESRCH must be swallowed silently rather than propagating."""
+    t = TmuxClient(socket=tmux_server)
+    shell_pid = await t.pane_pid(pane_id)
+    exe = TmuxPaneExecutor(tmux=t, pane=pane_id, shell_pid=shell_pid)
+
+    # Force _read_tpgid to return a non-shell pgid so we reach os.killpg.
+    async def fake_tpgid(self, tty):
+        return shell_pid + 1
+
+    monkeypatch.setattr(TmuxPaneExecutor, "_read_tpgid", fake_tpgid)
+
+    def boom(pgid, signum):
+        raise ProcessLookupError("race: process already exited")
+
+    monkeypatch.setattr("tmuxllm.dispatcher.os.killpg", boom)
+
+    await exe.send_signal("SIGINT")  # must not raise
 
 
 @pytest.mark.tmux
