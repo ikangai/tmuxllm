@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import time
 from collections import Counter
+from dataclasses import dataclass, field
 
 from .events import Event, Kind
+from .state import AgentState
 
 
 def compact_spans(evicted: list[Event]) -> str:
@@ -33,3 +37,28 @@ def compact_spans(evicted: list[Event]) -> str:
             bits.append(f"regex_hits=[{hits_str}]")
         lines.append(" ".join(bits))
     return "\n".join(lines)
+
+
+@dataclass
+class BackgroundCompactor:
+    state: AgentState
+    max_age_s: float = 60.0
+    poll_s: float = 1.0
+    _stop: asyncio.Event = field(init=False, default_factory=asyncio.Event)
+
+    async def run(self) -> None:
+        while not self._stop.is_set():
+            now = time.time()
+            evicted = list(self.state.evict_older_than(self.max_age_s, now))
+            if evicted:
+                added = compact_spans(evicted)
+                if added:
+                    sep = "\n" if self.state.rolling_summary else ""
+                    self.state.rolling_summary += sep + added
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=self.poll_s)
+            except TimeoutError:
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()

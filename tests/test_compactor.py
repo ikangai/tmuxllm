@@ -1,5 +1,9 @@
-from tmuxllm.compactor import compact_spans
+import asyncio
+import time
+
+from tmuxllm.compactor import BackgroundCompactor, compact_spans
 from tmuxllm.events import Event, Kind, Tier
+from tmuxllm.state import AgentState
 
 
 def ev(kind: Kind, ts: float, **payload) -> Event:
@@ -61,3 +65,87 @@ def test_relative_timestamp_present():
     evicted = [ev(Kind.CMD_CHANGE, 42.0, to="x")]
     out = compact_spans(evicted)
     assert "T-" in out
+
+
+# --- BackgroundCompactor tests ---
+
+
+async def test_compactor_summarises_when_log_grows():
+    state = AgentState(max_events=5)
+    t0 = time.time() - 10
+    for i in range(10):
+        state.push(
+            Event(
+                ts=t0 + i * 0.01,
+                tier=Tier.HIGH,
+                kind=Kind.CMD_CHANGE,
+                payload={"to": "x"},
+            )
+        )
+    comp = BackgroundCompactor(state, max_age_s=0.05, poll_s=0.02)
+    task = asyncio.create_task(comp.run())
+    # Give the compactor a few ticks.
+    await asyncio.sleep(0.15)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    assert "cmd=x" in state.rolling_summary
+
+
+async def test_compactor_appends_multiple_batches():
+    """Two separate eviction batches should produce two separated lines."""
+    state = AgentState()
+    now = time.time()
+    # Old batch
+    state.push(
+        Event(
+            ts=now - 10,
+            tier=Tier.HIGH,
+            kind=Kind.CMD_CHANGE,
+            payload={"to": "alpha"},
+        )
+    )
+    comp = BackgroundCompactor(state, max_age_s=5.0, poll_s=0.01)
+    task = asyncio.create_task(comp.run())
+    await asyncio.sleep(0.05)
+    first = state.rolling_summary
+    assert "alpha" in first
+
+    # Push another old event; it must trigger another append.
+    state.push(
+        Event(
+            ts=now - 9,
+            tier=Tier.HIGH,
+            kind=Kind.CMD_CHANGE,
+            payload={"to": "beta"},
+        )
+    )
+    await asyncio.sleep(0.05)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    assert "alpha" in state.rolling_summary
+    assert "beta" in state.rolling_summary
+    # Two separate append operations should produce 2 lines.
+    assert state.rolling_summary.count("\n") >= 1
+
+
+async def test_compactor_stop_is_clean():
+    state = AgentState()
+    comp = BackgroundCompactor(state, max_age_s=60.0, poll_s=1.0)
+    task = asyncio.create_task(comp.run())
+    await asyncio.sleep(0.02)
+    comp.stop()
+    # Must not wait full poll_s.
+    await asyncio.wait_for(task, timeout=0.5)
+
+
+async def test_compactor_does_nothing_when_no_eviction():
+    state = AgentState()
+    now = time.time()
+    state.push(Event(ts=now, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"to": "fresh"}))
+    comp = BackgroundCompactor(state, max_age_s=60.0, poll_s=0.01)
+    task = asyncio.create_task(comp.run())
+    await asyncio.sleep(0.05)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    # Nothing evicted (event is too young).
+    assert state.rolling_summary == ""
