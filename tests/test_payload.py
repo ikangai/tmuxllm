@@ -160,3 +160,80 @@ async def test_payload_truncates_long_scrollback(tmux_server, pane_id):
     )
     assert len(payload["current_observation"]["scrollback"]) == 16_000
     assert payload["current_observation"]["scrollback"].endswith("Z" * 100)
+
+
+async def test_payload_state_snapshot_is_atomic(tmux_server, pane_id):
+    """State pushed DURING payload build must not land in this payload's events."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    t = TmuxClient(socket=tmux_server)
+    state = AgentState()
+    state.push(Event(ts=1.0, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"to": "a"}))
+    epoch_before = state.epoch
+    initial_events = len(state.recent_events())
+
+    # Rig capture_pane to push a new event DURING its await — if snapshot isn't
+    # taken before the awaits, the payload's recent_events/epoch will include it.
+    async def slow_capture(*args, **kwargs):
+        state.push(Event(ts=2.0, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"to": "b"}))
+        await asyncio.sleep(0)
+        return "pane-text"
+
+    t.capture_pane = AsyncMock(side_effect=slow_capture)
+    t.current_command = AsyncMock(return_value="zsh")
+
+    payload = await build_rich_payload(
+        tmux=t, pane=pane_id, state=state, action_history=[], goal="x"
+    )
+    assert payload["current_observation"]["epoch"] == epoch_before
+    assert len(payload["recent_events"]) == initial_events
+
+
+async def test_payload_captures_run_in_parallel():
+    """The three tmux awaits must be scheduled concurrently (asyncio.gather)."""
+    import asyncio
+
+    order: list[str] = []
+
+    async def slow_visible(*args, **kwargs):
+        order.append("visible_start")
+        await asyncio.sleep(0.05)
+        order.append("visible_end")
+        return "v"
+
+    async def slow_scrollback(*args, **kwargs):
+        order.append("scrollback_start")
+        await asyncio.sleep(0.05)
+        order.append("scrollback_end")
+        return "s"
+
+    async def slow_cmd(*args, **kwargs):
+        order.append("cmd_start")
+        await asyncio.sleep(0.05)
+        order.append("cmd_end")
+        return "zsh"
+
+    class FakeTmux:
+        async def capture_pane(self, pane, *, ansi=False, scrollback=0):
+            return await (slow_visible() if ansi else slow_scrollback())
+
+        async def current_command(self, pane):
+            return await slow_cmd()
+
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    await build_rich_payload(
+        tmux=FakeTmux(),  # type: ignore[arg-type]
+        pane="%0",
+        state=AgentState(),
+        action_history=[],
+        goal="x",
+    )
+    elapsed = loop.time() - t0
+    # Sequential would take ~0.15s; parallel ~0.05s. Accept up to 0.10s.
+    assert elapsed < 0.10, f"captures appear sequential: {elapsed:.3f}s"
+    # All three "_start" events should happen before any "_end" → interleaved.
+    starts = [i for i, x in enumerate(order) if x.endswith("_start")]
+    ends = [i for i, x in enumerate(order) if x.endswith("_end")]
+    assert max(starts) < min(ends), f"not interleaved: {order}"

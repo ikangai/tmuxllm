@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -39,19 +40,28 @@ async def build_rich_payload(
     if scrollback_lines < 0:
         raise ValueError(f"scrollback_lines must be >= 0, got {scrollback_lines}")
 
-    visible = await tmux.capture_pane(pane, ansi=True)
-    scrollback = await tmux.capture_pane(pane, scrollback=scrollback_lines)
-    cmd = await tmux.current_command(pane)
+    # Snapshot mutable state BEFORE any await so concurrent pushes don't
+    # land in this payload's recent_events / epoch.
+    epoch = state.epoch
+    events_snapshot = state.recent_events()
+    rolling = state.rolling_summary
+
+    # Run the three tmux calls concurrently (~3x faster than sequential).
+    visible, scrollback, cmd = await asyncio.gather(
+        tmux.capture_pane(pane, ansi=True),
+        tmux.capture_pane(pane, scrollback=scrollback_lines),
+        tmux.current_command(pane),
+    )
 
     payload = {
         "goal": goal,
-        "rolling_summary": state.rolling_summary[-max_rolling_summary_chars:],
+        "rolling_summary": rolling[-max_rolling_summary_chars:],
         "recent_events": [
             {"ts": e.ts, "tier": e.tier.value, "kind": e.kind.value, "payload": e.payload}
-            for e in state.recent_events()
+            for e in events_snapshot
         ],
         "current_observation": {
-            "epoch": state.epoch,
+            "epoch": epoch,
             "visible": visible,
             "scrollback": scrollback[-max_scrollback_chars:],
             "current_command": cmd,
