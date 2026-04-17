@@ -117,10 +117,6 @@ async def test_payload_raises_when_event_payload_not_json_safe(tmux_server, pane
 
     t = TmuxClient(socket=tmux_server)
     state = AgentState()
-    state.push(
-        Event(ts=1.0, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"obj": Weird()})
-    )
+    state.push(Event(ts=1.0, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"obj": Weird()}))
     with pytest.raises(PayloadValidationError):
-        await build_rich_payload(
-            tmux=t, pane=pane_id, state=state, action_history=[], goal="x"
-        )
+        await build_rich_payload(tmux=t, pane=pane_id, state=state, action_history=[], goal="x")
