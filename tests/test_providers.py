@@ -1,0 +1,55 @@
+import dataclasses
+
+import pytest
+
+
+def test_load_claude_opus_profile():
+    from tmuxllm.providers import load_profile
+
+    p = load_profile("config/providers/claude-opus.yaml")
+    assert p.model.startswith("anthropic/")
+    assert p.settling_window_ms == 300
+    assert p.snapshot_scrollback_lines == 200
+    assert p.context_window == 200_000
+
+
+def test_profile_is_frozen():
+    from tmuxllm.providers import load_profile
+
+    p = load_profile("config/providers/claude-opus.yaml")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        p.model = "something-else"  # type: ignore[misc]
+
+
+def test_profile_optional_api_overrides_default_none():
+    from tmuxllm.providers import load_profile
+
+    p = load_profile("config/providers/claude-opus.yaml")
+    assert p.api_base is None
+    assert p.api_key_env is None
+
+
+def test_load_profile_missing_file_raises():
+    from tmuxllm.providers import load_profile
+
+    with pytest.raises(FileNotFoundError):
+        load_profile("config/providers/does-not-exist.yaml")
+
+
+def test_load_profile_rejects_unknown_field(tmp_path):
+    from tmuxllm.providers import load_profile
+
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(
+        "model: x\n"
+        "context_window: 1\n"
+        "tool_use_native: true\n"
+        "prompt_caching: false\n"
+        "settling_window_ms: 1\n"
+        "layer2_max_events: 1\n"
+        "layer2_max_age_s: 1\n"
+        "snapshot_scrollback_lines: 1\n"
+        "mystery_field: 42\n"
+    )
+    with pytest.raises(TypeError):
+        load_profile(bad)
