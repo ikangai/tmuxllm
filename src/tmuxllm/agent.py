@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .compactor import BackgroundCompactor
@@ -10,8 +11,8 @@ from .installer import install_pane_hooks
 from .llm import LiteLLMClient
 from .payload import ActionRecord, build_rich_payload
 from .pipeline import PipelineRunner
-from .providers import load_profile
-from .reasoner import Reasoner
+from .providers import load_profile, resolve_profile
+from .reasoner import Decision, Reasoner
 from .state import AgentState
 from .tmux import TmuxClient
 
@@ -33,6 +34,7 @@ class AgentConfig:
     profile_path: str
     system_prompt: str = _DEFAULT_SYSTEM_PROMPT
     tmux_socket: str | None = None  # None → default tmux socket
+    on_decision: Callable[[Decision], None] | None = None
 
 
 async def run_agent(cfg: AgentConfig) -> str:
@@ -42,7 +44,7 @@ async def run_agent(cfg: AgentConfig) -> str:
     LLM-reported exit_status ("success" / "failure") or "error" on any
     unexpected exit path.
     """
-    profile = load_profile(cfg.profile_path)
+    profile = load_profile(resolve_profile(cfg.profile_path))
     t = TmuxClient(socket=cfg.tmux_socket)
     shell_pid = await t.pane_pid(cfg.pane)
     state = AgentState(max_events=profile.layer2_max_events)
@@ -55,6 +57,7 @@ async def run_agent(cfg: AgentConfig) -> str:
         model=profile.model,
         api_base=profile.api_base,
         api_key=os.environ.get(api_key_env),
+        tool_dialect=profile.tool_dialect,
     )
 
     action_history: list[ActionRecord] = []
@@ -85,6 +88,8 @@ async def run_agent(cfg: AgentConfig) -> str:
     result: dict[str, str] = {"summary": "", "status": "error"}
 
     async def handle(decision) -> None:
+        if cfg.on_decision is not None:
+            cfg.on_decision(decision)
         loop = asyncio.get_running_loop()
         action_history.append(
             ActionRecord(

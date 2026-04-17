@@ -141,6 +141,17 @@ class Reasoner:
             result = on_decision(decision)
             if inspect.isawaitable(result):
                 await result
+            if decision.tool_call.name == "wait":
+                # Suspend until a HIGH event lands rather than spinning the
+                # reasoner every settling window. Without this, `wait` is a
+                # near-no-op and the model gets re-prompted ~3×/s on silent
+                # long-running commands, leading to impatient SIGINTs. Cap
+                # with a safety timeout so a missed event can't deadlock.
+                try:
+                    await asyncio.wait_for(self.state.interrupt.wait(), timeout=10.0)
+                except TimeoutError:
+                    pass
+                continue
             if decision.tool_call.name == "observe":
                 continue
             if terminate_on_done and decision.tool_call.name == "done":

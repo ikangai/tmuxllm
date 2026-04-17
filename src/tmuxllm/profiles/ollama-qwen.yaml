@@ -1,0 +1,10 @@
+model: ollama_chat/qwen2.5:7b
+context_window: 8192
+tool_use_native: true
+prompt_caching: false
+settling_window_ms: 1000
+layer2_max_events: 5
+layer2_max_age_s: 15
+snapshot_scrollback_lines: 60
+api_base: http://localhost:11434
+tool_dialect: openai

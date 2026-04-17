@@ -229,6 +229,80 @@ async def test_litellm_normalizes_openai_style_tool_deltas(monkeypatch):
     assert tool_uses[0]["input"] == {"keys": "ls\r"}
 
 
+async def test_litellm_openai_dialect_wraps_tools(monkeypatch):
+    """When tool_dialect='openai', LiteLLMClient must translate native Anthropic
+    tool schemas ({name, description, input_schema}) into OpenAI function shape
+    ({"type":"function","function":{name,description,parameters}}) so providers
+    like OpenRouter/OpenAI/Ollama/LM Studio actually receive argument schemas."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient
+
+    captured: dict = {}
+
+    async def fake_acompletion(**kwargs):
+        captured.update(kwargs)
+
+        async def empty_gen():
+            if False:
+                yield None
+
+        return empty_gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="openrouter/openai/gpt-4o-mini", tool_dialect="openai")
+    native = [
+        {
+            "name": "send_keys",
+            "description": "type chars",
+            "input_schema": {"type": "object", "properties": {"keys": {"type": "string"}}},
+        }
+    ]
+    async for _ in client.stream(messages=[], tools=native):
+        pass
+
+    assert captured["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                "name": "send_keys",
+                "description": "type chars",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"keys": {"type": "string"}},
+                },
+            },
+        }
+    ]
+
+
+async def test_litellm_anthropic_dialect_is_default_and_preserves_shape(monkeypatch):
+    """Default dialect stays Anthropic-native: tools pass through unchanged."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient
+
+    captured: dict = {}
+
+    async def fake_acompletion(**kwargs):
+        captured.update(kwargs)
+
+        async def empty_gen():
+            if False:
+                yield None
+
+        return empty_gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="anthropic/claude-opus-4-7")
+    native = [{"name": "x", "description": "y", "input_schema": {"type": "object"}}]
+    async for _ in client.stream(messages=[], tools=native):
+        pass
+    assert captured["tools"] == native
+
+
 async def test_litellm_passes_through_native_anthropic_chunks(monkeypatch):
     """If the upstream already yields Anthropic-native dict chunks (e.g. from
     a test stub), LiteLLMClient should pass them through unchanged."""

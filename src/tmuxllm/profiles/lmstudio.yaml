@@ -1,0 +1,10 @@
+model: lm_studio/qwen2.5-7b-instruct
+context_window: 8192
+tool_use_native: true
+prompt_caching: false
+settling_window_ms: 1000
+layer2_max_events: 8
+layer2_max_age_s: 20
+snapshot_scrollback_lines: 80
+api_base: http://localhost:1234/v1
+tool_dialect: openai

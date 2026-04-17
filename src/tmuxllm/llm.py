@@ -38,6 +38,7 @@ class LiteLLMClient:
     api_base: str | None = None
     api_key: str | None = None
     timeout_s: float | None = None
+    tool_dialect: str = "anthropic"
 
     async def stream(
         self, *, messages: list[dict], tools: list[dict]
@@ -46,15 +47,30 @@ class LiteLLMClient:
         # to be configured (e.g., for tests that never actually call out).
         import litellm
 
-        # Pass tools in their native Anthropic shape (with input_schema).
-        # LiteLLM's Anthropic handler detects native format via the
-        # presence of "input_schema" and passes through; wrapping in the
-        # OpenAI `{"type":"function","function":...}` shape would silently
-        # drop our schemas because LiteLLM expects `parameters` there.
+        # Anthropic dialect: pass tools as native shape (with `input_schema`).
+        # OpenAI dialect (OpenRouter/OpenAI/Ollama/LM Studio): rewrite to
+        # `{"type":"function","function":{name,description,parameters}}` —
+        # LiteLLM does not translate `input_schema` for these backends and
+        # would silently forward tools without argument schemas otherwise.
+        if self.tool_dialect == "openai":
+            wire_tools: list[dict] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t["input_schema"],
+                    },
+                }
+                for t in tools
+            ]
+        else:
+            wire_tools = tools
+
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "tools": tools,
+            "tools": wire_tools,
             "stream": True,
             "api_base": self.api_base,
             "api_key": self.api_key,

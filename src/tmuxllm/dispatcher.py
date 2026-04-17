@@ -81,7 +81,13 @@ class TmuxPaneExecutor:
     shell_pid: int
 
     async def send_keys(self, keys: str) -> None:
-        if keys.endswith("\r"):
+        # Some providers (notably Claude via OpenRouter's OpenAI-shaped
+        # function-call JSON) emit the submit marker as the two-char literal
+        # `\r` (backslash-r) instead of a real CR. Normalise both shapes to a
+        # real CR here so the pane contract stays "trailing CR = submit".
+        if keys.endswith(("\\r", "\\n")):
+            keys = keys[:-2] + "\r"
+        if keys.endswith(("\r", "\n")):
             literal = keys[:-1]
             if literal:
                 await self.tmux.send_keys(self.pane, literal)

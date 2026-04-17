@@ -4,9 +4,9 @@ import pytest
 
 
 def test_load_claude_opus_profile():
-    from tmuxllm.providers import load_profile
+    from tmuxllm.providers import load_profile, resolve_profile
 
-    p = load_profile("config/providers/claude-opus.yaml")
+    p = load_profile(resolve_profile("claude-opus"))
     assert p.model.startswith("anthropic/")
     assert p.settling_window_ms == 300
     assert p.snapshot_scrollback_lines == 200
@@ -14,17 +14,17 @@ def test_load_claude_opus_profile():
 
 
 def test_profile_is_frozen():
-    from tmuxllm.providers import load_profile
+    from tmuxllm.providers import load_profile, resolve_profile
 
-    p = load_profile("config/providers/claude-opus.yaml")
+    p = load_profile(resolve_profile("claude-opus"))
     with pytest.raises(dataclasses.FrozenInstanceError):
         p.model = "something-else"  # type: ignore[misc]
 
 
 def test_profile_optional_api_overrides_default_none():
-    from tmuxllm.providers import load_profile
+    from tmuxllm.providers import load_profile, resolve_profile
 
-    p = load_profile("config/providers/claude-opus.yaml")
+    p = load_profile(resolve_profile("claude-opus"))
     assert p.api_base is None
     assert p.api_key_env is None
 

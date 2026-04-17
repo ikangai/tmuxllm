@@ -32,7 +32,7 @@ async def test_e2e_npm_happy(short_tmp, tmux_server, pane_id):
             "Install dependencies with `npm install` and run `npm test`. "
             "Report success if the tests pass, failure otherwise."
         ),
-        profile_path="config/providers/claude-opus.yaml",
+        profile_path="claude-opus",
         tmux_socket=tmux_server,
     )
 

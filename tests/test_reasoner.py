@@ -194,6 +194,60 @@ async def test_reason_loop_respects_observe_tool_and_continues():
     assert [d.tool_call.name for d in decisions] == ["observe", "done"]
 
 
+async def test_wait_decision_blocks_loop_until_high_event():
+    """When the model returns `wait`, the reason_loop must suspend until a
+    HIGH event lands (not just re-reason after the next settling window).
+
+    Without this, `wait` is a no-op and the model gets re-prompted every
+    settling_window_s seconds, leading to impatient SIGINTs on long-running
+    silent commands.
+    """
+    llm = FakeLLM(
+        responses=[
+            FakeToolCall(name="wait", args={}),
+            FakeToolCall(name="done", args={"summary": "ok", "exit_status": "success"}),
+        ]
+    )
+    state = AgentState()
+    # Prime first settling so the first decision can be reached quickly.
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    decisions: list = []
+
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.01,
+    )
+
+    def collect(d):
+        decisions.append(d.tool_call.name)
+
+    loop_task = asyncio.create_task(
+        r.reason_loop(on_decision=collect, terminate_on_done=True)
+    )
+
+    # Wait until the first `wait` decision lands.
+    for _ in range(100):
+        await asyncio.sleep(0.005)
+        if decisions:
+            break
+    assert decisions == ["wait"], f"first decision should be wait: {decisions}"
+
+    # Give the loop ~10× the settling window. Without proper wait semantics,
+    # the loop would re-reason and consume the second response (`done`).
+    await asyncio.sleep(0.1)
+    assert decisions == ["wait"], (
+        f"loop re-reasoned after `wait` without an interrupt: {decisions}"
+    )
+
+    # Fire a HIGH event — loop should now reason again and consume `done`.
+    state.push(Event(ts=1, tier=Tier.HIGH, kind=Kind.SILENCE, payload={}))
+    await asyncio.wait_for(loop_task, timeout=1.0)
+    assert decisions == ["wait", "done"]
+
+
 async def test_reason_loop_cancels_in_flight_on_interrupt():
     """A new HIGH event mid-reasoning must abort the LLM call (was_cancelled=True)."""
     llm = FakeLLM(

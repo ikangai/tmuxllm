@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib.resources import as_file, files
 from pathlib import Path
 
 import yaml
@@ -18,6 +19,7 @@ class Profile:
     snapshot_scrollback_lines: int
     api_base: str | None = None
     api_key_env: str | None = None
+    tool_dialect: str = "anthropic"
 
 
 def load_profile(path: str | Path) -> Profile:
@@ -27,3 +29,27 @@ def load_profile(path: str | Path) -> Profile:
     if not isinstance(raw, dict):
         raise ValueError(f"profile at {path} must be a mapping, got {type(raw).__name__}")
     return Profile(**raw)
+
+
+def resolve_profile(name_or_path: str) -> str:
+    """Turn a short bundled name (`openrouter-sonnet`) or a filesystem path
+    into an absolute yaml path. Raises FileNotFoundError when neither matches.
+    """
+    p = Path(name_or_path)
+    if p.exists():
+        return str(p.resolve())
+    short = name_or_path.removesuffix(".yaml")
+    bundled = files("tmuxllm.profiles").joinpath(f"{short}.yaml")
+    with as_file(bundled) as path:
+        if path.exists():
+            return str(path)
+    raise FileNotFoundError(
+        f"profile {name_or_path!r} not found as a path or as a bundled profile "
+        f"(tmuxllm/profiles/{short}.yaml)"
+    )
+
+
+def list_bundled_profiles() -> list[str]:
+    """Return the short names of all profiles shipped inside the package."""
+    root = files("tmuxllm.profiles")
+    return sorted(p.name.removesuffix(".yaml") for p in root.iterdir() if p.name.endswith(".yaml"))
