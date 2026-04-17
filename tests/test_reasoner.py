@@ -148,3 +148,130 @@ async def test_reasoner_rejects_unknown_tool_name():
     decision = await r.reason_once()
     assert decision.tool_call.name == "observe"
     assert "launch_missiles" in decision.tool_call.args.get("note", "")
+
+
+# --- reason_loop / cancellation tests ---
+
+
+import asyncio  # noqa: E402
+
+from tmuxllm.events import Event, Kind, Tier  # noqa: E402
+
+
+async def test_reason_loop_respects_observe_tool_and_continues():
+    """observe → loop should NOT terminate; next decision should be fetched."""
+    llm = FakeLLM(
+        responses=[
+            FakeToolCall(name="observe", args={}),
+            FakeToolCall(name="done", args={"summary": "ok", "exit_status": "success"}),
+        ]
+    )
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    decisions: list = []
+
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.01,
+    )
+
+    async def trigger_next():
+        # Wait past first settling + first decision, then push a new HIGH event
+        # to unblock the second settling cycle.
+        await asyncio.sleep(0.05)
+        state.push(Event(ts=1, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"to": "x"}))
+
+    async def collect(d):
+        decisions.append(d)
+
+    async with asyncio.TaskGroup() as tg:
+        tg.create_task(trigger_next())
+        tg.create_task(r.reason_loop(on_decision=collect, terminate_on_done=True))
+
+    assert [d.tool_call.name for d in decisions] == ["observe", "done"]
+
+
+async def test_reason_loop_cancels_in_flight_on_interrupt():
+    """A new HIGH event mid-reasoning must abort the LLM call (was_cancelled=True)."""
+    llm = FakeLLM(
+        responses=[
+            FakeToolCall(name="observe", args={}),
+            FakeToolCall(name="done", args={"summary": "", "exit_status": "success"}),
+        ],
+        delay_s=1.0,  # long, so the interrupt arrives during streaming
+    )
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.01,
+    )
+
+    async def interrupt_mid_call():
+        # Wait past settling gate (~0.01s) plus some ramp-up into the stream's delay.
+        await asyncio.sleep(0.1)
+        state.push(Event(ts=2, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={}))
+
+    async with asyncio.TaskGroup() as tg:
+        tg.create_task(interrupt_mid_call())
+        tg.create_task(r.reason_loop(on_decision=lambda _d: None, terminate_on_done=True))
+
+    # The first in-flight call was aborted.
+    assert llm.was_cancelled
+
+
+async def test_reason_loop_terminates_on_done():
+    """done → loop should exit cleanly."""
+    llm = FakeLLM(
+        responses=[FakeToolCall(name="done", args={"summary": "ok", "exit_status": "success"})]
+    )
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    decisions: list = []
+
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.01,
+    )
+
+    await asyncio.wait_for(
+        r.reason_loop(on_decision=decisions.append, terminate_on_done=True),
+        timeout=1.0,
+    )
+    assert [d.tool_call.name for d in decisions] == ["done"]
+
+
+async def test_reason_once_cancellable_returns_none_on_interrupt():
+    """A cancelled in-flight call returns None (so the loop can re-reason)."""
+    llm = FakeLLM(
+        responses=[FakeToolCall(name="observe", args={})],
+        delay_s=1.0,
+    )
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.01,
+    )
+
+    async def bump():
+        await asyncio.sleep(0.05)
+        state.push(Event(ts=1, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={}))
+
+    bump_task = asyncio.create_task(bump())
+    result = await r.reason_once_cancellable()
+    await bump_task
+    assert result is None
+    assert llm.was_cancelled

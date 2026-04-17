@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from .gates import wait_for_settling
 from .llm import LLMStream, ToolCall
 from .state import AgentState
 from .tools import TOOL_SCHEMAS
@@ -23,6 +26,7 @@ class Reasoner:
     state: AgentState
     build_payload: Callable[[], Awaitable[dict]]
     system_prompt: str
+    settling_window_s: float = 0.3
 
     def __post_init__(self) -> None:
         if not isinstance(self.llm, LLMStream):
@@ -30,9 +34,20 @@ class Reasoner:
                 f"llm must implement the LLMStream protocol, got {type(self.llm).__name__}"
             )
 
+    def _resolve_tool(self, chunk: dict, current: ToolCall | None) -> ToolCall | None:
+        """Pull a ToolCall out of a chunk, or keep the current one."""
+        if chunk.get("type") != "tool_use":
+            return current
+        name = chunk["name"]
+        if name not in _VALID_TOOL_NAMES:
+            return ToolCall(
+                name="observe",
+                args={"note": f"LLM proposed unknown tool: {name!r}"},
+            )
+        return ToolCall(name=name, args=chunk["input"])
+
     async def reason_once(self) -> Decision:
-        # Capture epoch BEFORE the payload + LLM awaits so later CAS checks
-        # can detect events that arrived during reasoning.
+        """Single reasoning cycle without mid-stream cancellation."""
         reasoning_epoch = self.state.epoch
         obs = await self.build_payload()
         messages = [
@@ -41,17 +56,91 @@ class Reasoner:
         ]
         tool_call: ToolCall | None = None
         async for chunk in self.llm.stream(messages=messages, tools=TOOL_SCHEMAS):
-            if chunk.get("type") != "tool_use":
-                continue
-            name = chunk["name"]
-            if name not in _VALID_TOOL_NAMES:
-                # Hallucinated tool — fall through to observe fallback below.
-                tool_call = ToolCall(
-                    name="observe",
-                    args={"note": f"LLM proposed unknown tool: {name!r}"},
-                )
-                continue
-            tool_call = ToolCall(name=name, args=chunk["input"])
+            tool_call = self._resolve_tool(chunk, tool_call)
         if tool_call is None:
             tool_call = ToolCall(name="observe", args={"note": "no tool selected"})
         return Decision(tool_call=tool_call, reasoning_epoch=reasoning_epoch)
+
+    async def reason_once_cancellable(self) -> Decision | None:
+        """Reason with mid-stream abort: if a HIGH event lands after this cycle
+        started (state.epoch > reasoning_epoch), tear down the LLM call and
+        return None. The caller (reason_loop) restarts from the settling gate.
+
+        Uses a concurrent watcher task so cancellation propagates into long
+        awaits inside the LLM stream (e.g. the HTTP read), not just chunk
+        boundaries.
+        """
+        reasoning_epoch = self.state.epoch
+        obs = await self.build_payload()
+        messages = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": json.dumps(obs)},
+        ]
+        tool_call: ToolCall | None = None
+
+        async def consume() -> None:
+            nonlocal tool_call
+            async for chunk in self.llm.stream(messages=messages, tools=TOOL_SCHEMAS):
+                tool_call = self._resolve_tool(chunk, tool_call)
+
+        async def watch_interrupt() -> None:
+            # Fires when state.push sets interrupt for a newer epoch.
+            while True:
+                await self.state.interrupt.wait()
+                if self.state.epoch > reasoning_epoch:
+                    return
+                # Same-epoch set — shouldn't happen but be defensive.
+                await asyncio.sleep(0.01)
+
+        consume_task = asyncio.create_task(consume())
+        watch_task = asyncio.create_task(watch_interrupt())
+
+        done, pending = await asyncio.wait(
+            [consume_task, watch_task],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        # Tear down whichever task is still running.
+        for t in pending:
+            t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+
+        if watch_task in done:
+            # Interrupt fired → consume was cancelled by the teardown above.
+            return None
+
+        # consume_task finished first (stream ended normally). Surface any error.
+        if exc := consume_task.exception():
+            raise exc
+
+        if tool_call is None:
+            tool_call = ToolCall(name="observe", args={"note": "no tool selected"})
+        return Decision(tool_call=tool_call, reasoning_epoch=reasoning_epoch)
+
+    async def reason_loop(
+        self,
+        *,
+        on_decision: Callable[[Decision], Awaitable[None] | None],
+        terminate_on_done: bool = True,
+    ) -> None:
+        """Loop: wait for settling → reason → dispatch → repeat.
+
+        Returns when a `done` decision is dispatched (if terminate_on_done).
+        An `observe` decision does NOT terminate — it just continues watching.
+        A cancelled cycle (None decision) restarts from the settling gate.
+        """
+        while True:
+            await wait_for_settling(self.state.interrupt, self.settling_window_s)
+            decision = await self.reason_once_cancellable()
+            if decision is None:
+                continue
+            result = on_decision(decision)
+            if inspect.isawaitable(result):
+                await result
+            if decision.tool_call.name == "observe":
+                continue
+            if terminate_on_done and decision.tool_call.name == "done":
+                return
