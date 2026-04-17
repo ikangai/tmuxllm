@@ -111,9 +111,7 @@ async def test_reasoner_serialises_payload_as_json():
         return {"goal": "x", "opts": None, "on": True}
 
     state = AgentState()
-    r = Reasoner(
-        llm=CapturingLLM(), state=state, build_payload=payload, system_prompt=""
-    )
+    r = Reasoner(llm=CapturingLLM(), state=state, build_payload=payload, system_prompt="")
     await r.reason_once()
     # JSON round-trip succeeds with real JSON; repr() would fail (None vs null).
     parsed = json.loads(captured["user_content"])
@@ -146,9 +144,7 @@ async def test_reasoner_rejects_unknown_tool_name():
             yield {"type": "tool_use", "name": "launch_missiles", "input": {"target": "moon"}}
 
     state = AgentState()
-    r = Reasoner(
-        llm=HallucinatingLLM(), state=state, build_payload=stub_payload, system_prompt=""
-    )
+    r = Reasoner(llm=HallucinatingLLM(), state=state, build_payload=stub_payload, system_prompt="")
     decision = await r.reason_once()
     assert decision.tool_call.name == "observe"
     assert "launch_missiles" in decision.tool_call.args.get("note", "")
