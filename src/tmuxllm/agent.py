@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import asyncio
+import os
+from dataclasses import dataclass
+
+from .compactor import BackgroundCompactor
+from .dispatcher import Dispatcher, DispatchResult, TmuxPaneExecutor
+from .installer import install_pane_hooks
+from .llm import LiteLLMClient
+from .payload import ActionRecord, build_rich_payload
+from .pipeline import PipelineRunner
+from .providers import load_profile
+from .reasoner import Reasoner
+from .state import AgentState
+from .tmux import TmuxClient
+
+_DEFAULT_SYSTEM_PROMPT = (
+    "You drive a shell via a tmux pane. Use send_keys to enter commands "
+    "(remember to trail with '\\r' to submit). Use send_signal to interrupt "
+    "a running foreground process. Use wait when the pane is mid-task. Use "
+    "observe to re-check without doing anything. Use done when the goal is "
+    "reached or is clearly unreachable, with exit_status='success' or "
+    "'failure' and a short summary."
+)
+
+
+@dataclass
+class AgentConfig:
+    pane: str
+    socket_path: str
+    goal: str
+    profile_path: str
+    system_prompt: str = _DEFAULT_SYSTEM_PROMPT
+    tmux_socket: str | None = None  # None → default tmux socket
+
+
+async def run_agent(cfg: AgentConfig) -> str:
+    """Drive a tmux pane toward `cfg.goal` with an LLM agent loop.
+
+    Returns a string of the form "<status>: <summary>" where status is the
+    LLM-reported exit_status ("success" / "failure") or "error" on any
+    unexpected exit path.
+    """
+    profile = load_profile(cfg.profile_path)
+    t = TmuxClient(socket=cfg.tmux_socket)
+    shell_pid = await t.pane_pid(cfg.pane)
+    state = AgentState(max_events=profile.layer2_max_events)
+
+    await install_pane_hooks(t, cfg.pane, socket_path=cfg.socket_path)
+    pipeline = PipelineRunner(tmux=t, pane=cfg.pane, state=state, socket_path=cfg.socket_path)
+
+    api_key_env = profile.api_key_env or "ANTHROPIC_API_KEY"
+    llm = LiteLLMClient(
+        model=profile.model,
+        api_base=profile.api_base,
+        api_key=os.environ.get(api_key_env),
+    )
+
+    action_history: list[ActionRecord] = []
+
+    async def payload() -> dict:
+        return await build_rich_payload(
+            tmux=t,
+            pane=cfg.pane,
+            state=state,
+            action_history=action_history,
+            goal=cfg.goal,
+            scrollback_lines=profile.snapshot_scrollback_lines,
+        )
+
+    reasoner = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=payload,
+        system_prompt=cfg.system_prompt,
+        settling_window_s=profile.settling_window_ms / 1000,
+    )
+    executor = TmuxPaneExecutor(tmux=t, pane=cfg.pane, shell_pid=shell_pid)
+    dispatcher = Dispatcher(state=state, executor=executor)
+    compactor = BackgroundCompactor(state=state, max_age_s=profile.layer2_max_age_s)
+
+    # Default-error so an unexpected exit path reads as a failure rather than
+    # a silent "success" in the return string.
+    result: dict[str, str] = {"summary": "", "status": "error"}
+
+    async def handle(decision) -> None:
+        loop = asyncio.get_running_loop()
+        action_history.append(
+            ActionRecord(
+                ts=loop.time(),
+                epoch=decision.reasoning_epoch,
+                tool=decision.tool_call.name,
+                args=dict(decision.tool_call.args),
+            )
+        )
+        dr = await dispatcher.submit(decision)
+        if dr is DispatchResult.DONE:
+            result["summary"] = decision.tool_call.args.get("summary", "")
+            result["status"] = decision.tool_call.args.get("exit_status", "error")
+
+    async with asyncio.TaskGroup() as tg:
+        tg.create_task(pipeline.run())
+        tg.create_task(compactor.run())
+        try:
+            await pipeline.ready.wait()
+            await reasoner.reason_loop(on_decision=handle, terminate_on_done=True)
+        finally:
+            pipeline.stop()
+            compactor.stop()
+
+    return f"{result['status']}: {result['summary']}"
