@@ -163,7 +163,8 @@ def main(argv: list[str] | None = None) -> int:
                 stderr=subprocess.DEVNULL,
             )
             # tmux on macOS doesn't always unlink the socket file on kill-server.
-            sock_path = Path(f"/tmp/tmux-{os.getuid()}/{tmux_socket}")
+            # /tmp/tmux-<uid>/ is tmux's hardcoded socket dir (not our choice): S108 doesn't apply.
+            sock_path = Path(f"/tmp/tmux-{os.getuid()}/{tmux_socket}")  # noqa: S108
             with contextlib.suppress(FileNotFoundError):
                 sock_path.unlink()
 
