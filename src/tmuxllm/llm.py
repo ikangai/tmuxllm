@@ -21,6 +21,7 @@ class ToolCall:
     args: Mapping[str, Any]
 
     def __post_init__(self) -> None:
+        """Freeze args into a read-only MappingProxyType to prevent post-construction mutation."""
         # Defensive copy + read-only view so downstream code can't mutate.
         self.args = MappingProxyType(dict(self.args))
 
@@ -31,7 +32,9 @@ class LLMStream(Protocol):
 
     def stream(
         self, *, messages: list[dict], tools: list[dict],
-    ) -> AsyncIterator[dict[str, Any]]: ...
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Yield normalized dict chunks (text_delta, tool_use) for one LLM completion."""
+        ...
 
 
 @dataclass
@@ -47,6 +50,7 @@ class LiteLLMClient:
     async def stream(
         self, *, messages: list[dict], tools: list[dict],
     ) -> AsyncIterator[dict[str, Any]]:
+        """Stream one completion, yielding `text_delta` and `tool_use` dicts."""
         # Import inside the method so importing this module doesn't require litellm
         # to be configured (e.g., for tests that never actually call out).
         import litellm

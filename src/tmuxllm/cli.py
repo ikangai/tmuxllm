@@ -55,6 +55,7 @@ def _leaf_exceptions(eg: BaseExceptionGroup) -> list[BaseException]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse argv, spawn or attach to a tmux pane, and run the agent loop."""
     p = argparse.ArgumentParser(
         prog="tmuxllm",
         description="Drive a tmux pane toward a goal with an LLM agent loop.",
