@@ -16,6 +16,40 @@ DEFAULT_MAX_ROLLING_SUMMARY_CHARS = 16_000
 DEFAULT_MAX_SCROLLBACK_CHARS = 65_536
 DEFAULT_MAX_PANE_LOG_CHARS = 65_536
 
+# Overlap-compression threshold: scrollback must be at least this many
+# characters before we swap it for a reference marker. Below this, the
+# marker costs about as many tokens as the content itself and the noise
+# isn't worth it. 256 bytes ≈ 4 lines of shell output — well under the
+# point where real savings kick in on a long session.
+MIN_COMPRESSIBLE_OVERLAP_CHARS = 256
+
+
+def compress_scrollback_against_pane_log(scrollback: str, pane_log: str) -> str:
+    """Return a compact replacement for `scrollback` when it's a byte-suffix
+    of `pane_log` (design: diff-compressed snapshots for large payloads).
+
+    Rationale: tmux's `capture-pane -S -N` (scrollback) and the persistent
+    `pipe-pane` log (pane_log) both carry plain-text pane output. On a
+    long-running session they overlap substantially — shipping both verbatim
+    in every LLM call wastes up to 64 KB of duplicate tokens. When the overlap
+    is a literal suffix, we can replace scrollback with a terse pointer;
+    the LLM still sees the bytes via the `pane_log` field.
+
+    The check is intentionally conservative (exact suffix match, not a
+    generalised substring search): false positives would silently lose
+    pane history that the LLM may need. When in doubt, return the input
+    unchanged — the uncompressed path is always correct.
+    """
+    if not scrollback or not pane_log:
+        return scrollback
+    if len(scrollback) > len(pane_log):
+        return scrollback  # scrollback reaches further back than pane_log
+    if len(scrollback) < MIN_COMPRESSIBLE_OVERLAP_CHARS:
+        return scrollback  # overlap too small to bother marking
+    if not pane_log.endswith(scrollback):
+        return scrollback  # not a byte-identical suffix — keep full content
+    return f"(last {len(scrollback)} chars identical to pane_log tail; see pane_log)"
+
 
 class PayloadValidationError(ValueError):
     """Raised when build_rich_payload produces a payload that cannot be JSON-serialised."""
@@ -55,6 +89,7 @@ async def build_rich_payload(
     max_rolling_summary_chars: int = DEFAULT_MAX_ROLLING_SUMMARY_CHARS,
     max_scrollback_chars: int = DEFAULT_MAX_SCROLLBACK_CHARS,
     max_pane_log_chars: int = DEFAULT_MAX_PANE_LOG_CHARS,
+    compress_snapshots: bool = True,
 ) -> dict[str, Any]:
     """Materialise the 3-layer Rich observation payload for the reasoner.
 
@@ -93,6 +128,10 @@ async def build_rich_payload(
     # own scrollback loses on TUI exit.
     pane_log = _read_pane_log_tail(tmux, pane, max_pane_log_chars)
 
+    scrollback_field = scrollback[-max_scrollback_chars:]
+    if compress_snapshots:
+        scrollback_field = compress_scrollback_against_pane_log(scrollback_field, pane_log)
+
     payload = {
         "goal": goal,
         "rolling_summary": rolling[-max_rolling_summary_chars:],
@@ -103,7 +142,7 @@ async def build_rich_payload(
         "current_observation": {
             "epoch": epoch,
             "visible": visible,
-            "scrollback": scrollback[-max_scrollback_chars:],
+            "scrollback": scrollback_field,
             "pane_log": pane_log,
             "current_command": cmd,
         },
