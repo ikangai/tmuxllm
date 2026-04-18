@@ -8,6 +8,9 @@ from dataclasses import dataclass, field
 
 from .events import Event, Kind, Tier
 
+# Per-kind bucket weights. Phase 0 has one LOW-tier kind (ACTIVITY); future
+# LOW kinds (e.g. pattern_match_soft) can be added here without touching the
+# call site. Kinds missing from this table fall back to 1.0 in push().
 _WEIGHTS: dict[Kind, float] = {
     Kind.ACTIVITY: 1.0,
 }

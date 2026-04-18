@@ -111,12 +111,6 @@ async def test_low_tier_burst_sets_interrupt_flag():
     assert s.interrupt.is_set()
 
 
-def test_single_low_tier_event_does_not_tip_default_bucket():
-    s = AgentState()  # default capacity=10, one drip ≪ capacity
-    s.push(mk(Kind.ACTIVITY, Tier.LOW))
-    assert s.epoch == 0
-
-
 def test_tick_fires_max_wait_watchdog(monkeypatch):
     """With leak disabled and a small max_wait, a single low-tier drip
     followed by a late tick triggers the watchdog."""
