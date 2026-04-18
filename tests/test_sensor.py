@@ -186,6 +186,122 @@ async def test_poller_ignores_failed_tpgid_reads(monkeypatch, tmux_server, pane_
     assert spurious == [], f"spurious events from -1 read: {spurious}"
 
 
+# --- PANE_DEAD emission (§8 known risk #5) ---
+
+
+async def test_poller_emits_pane_dead_on_cmd_query_failure():
+    """When tmux starts failing queries for the pane (pane killed, tmux server
+    crash, whatever), Poller must emit PANE_DEAD and return cleanly — not let
+    the TmuxError bubble out and crash the pipeline's TaskGroup."""
+    from tmuxllm.tmux import TmuxError
+
+    events: list = []
+
+    class DyingTmux:
+        async def pane_tty(self, pane: str) -> str:
+            return "/dev/ttys999"
+
+        async def current_command(self, pane: str) -> str:
+            raise TmuxError(("display-message",), exit_code=1, stderr="can't find pane")
+
+    poller = Poller(
+        tmux=DyingTmux(),  # type: ignore[arg-type]
+        pane="%0",
+        shell_pid=123,
+        on_event=events.append,
+        interval_s=0.01,
+    )
+    # tpgid read would also fail for a non-existent tty; short-circuit it.
+    async def _fake_tpgid(_tty: str) -> int:
+        return -1
+
+    poller._read_tpgid = _fake_tpgid  # type: ignore[method-assign]
+    await asyncio.wait_for(poller.run(), timeout=1.0)
+
+    assert any(ev.kind is Kind.PANE_DEAD for ev in events), (
+        f"expected PANE_DEAD event, got kinds={[e.kind for e in events]}"
+    )
+    pd = next(ev for ev in events if ev.kind is Kind.PANE_DEAD)
+    assert pd.payload.get("pane") == "%0"
+
+
+async def test_poller_emits_pane_dead_on_startup_failure():
+    """Edge case: the pane is already dead when we start polling (user passed
+    a stale pane_id, or tmux went away between agent setup and poll start).
+    Poller must still emit PANE_DEAD and return rather than leaking TmuxError."""
+    from tmuxllm.tmux import TmuxError
+
+    events: list = []
+
+    class DeadTmux:
+        async def pane_tty(self, pane: str) -> str:
+            raise TmuxError(("display-message",), exit_code=1, stderr="can't find pane")
+
+        async def current_command(self, pane: str) -> str:
+            raise TmuxError(("display-message",), exit_code=1, stderr="can't find pane")
+
+    poller = Poller(
+        tmux=DeadTmux(),  # type: ignore[arg-type]
+        pane="%0",
+        shell_pid=123,
+        on_event=events.append,
+        interval_s=0.01,
+    )
+    await asyncio.wait_for(poller.run(), timeout=1.0)
+    assert any(ev.kind is Kind.PANE_DEAD for ev in events)
+
+
+async def test_poller_emits_pane_dead_exactly_once():
+    """A dead pane shouldn't emit a flood of PANE_DEAD events. Poller returns
+    after the first emission."""
+    from tmuxllm.tmux import TmuxError
+
+    events: list = []
+
+    class DeadTmux:
+        async def pane_tty(self, pane: str) -> str:
+            raise TmuxError(("display-message",), exit_code=1)
+
+        async def current_command(self, pane: str) -> str:
+            raise TmuxError(("display-message",), exit_code=1)
+
+    poller = Poller(
+        tmux=DeadTmux(),  # type: ignore[arg-type]
+        pane="%0",
+        shell_pid=123,
+        on_event=events.append,
+        interval_s=0.01,
+    )
+    await asyncio.wait_for(poller.run(), timeout=1.0)
+    pd_events = [ev for ev in events if ev.kind is Kind.PANE_DEAD]
+    assert len(pd_events) == 1, f"expected exactly one PANE_DEAD, got {len(pd_events)}"
+
+
+@pytest.mark.tmux
+async def test_poller_emits_pane_dead_when_real_pane_killed(tmux_server, pane_id):
+    """Integration test: kill the pane mid-poll and verify PANE_DEAD emits."""
+    events: list = []
+    t = TmuxClient(socket=tmux_server)
+    shell_pid = await t.pane_pid(pane_id)
+    poller = Poller(
+        tmux=t,
+        pane=pane_id,
+        shell_pid=shell_pid,
+        interval_s=0.05,
+        on_event=events.append,
+    )
+    task = asyncio.create_task(poller.run())
+    await asyncio.sleep(0.1)
+    # Kill the only pane; the session dies with it.
+    kill = await asyncio.create_subprocess_exec(
+        "tmux", "-L", tmux_server, "kill-pane", "-t", pane_id,
+    )
+    await kill.wait()
+    # Poller should exit on its own within a few intervals.
+    await asyncio.wait_for(task, timeout=2.0)
+    assert any(ev.kind is Kind.PANE_DEAD for ev in events)
+
+
 @pytest.mark.tmux
 async def test_poller_stop_is_clean(tmux_server, pane_id):
     """Stop mid-interval must return quickly."""

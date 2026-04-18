@@ -7,6 +7,7 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from .events import Kind
 from .gates import wait_for_settling
 from .llm import LLMStream, ToolCall
 from .state import AgentState
@@ -221,6 +222,27 @@ class Reasoner:
         A cancelled cycle (None decision) restarts from the settling gate.
         """
         while True:
+            # PANE_DEAD is a terminal state — the pane cannot be driven any
+            # further. Short-circuit with a synthetic `done` so we don't
+            # waste an LLM round-trip on a dead pane, and exit unconditionally
+            # (even if the caller passed terminate_on_done=False, since there
+            # is nothing left to observe). Design §8 known risk #5.
+            if any(ev.kind is Kind.PANE_DEAD for ev in self.state.recent_events()):
+                decision = Decision(
+                    tool_call=ToolCall(
+                        name="done",
+                        args={
+                            "summary": "pane died before task completion",
+                            "exit_status": "error",
+                        },
+                    ),
+                    reasoning_epoch=self.state.epoch,
+                )
+                result = on_decision(decision)
+                if inspect.isawaitable(result):
+                    await result
+                return
+
             await wait_for_settling(
                 self.state.interrupt,
                 self.settling_window_s,

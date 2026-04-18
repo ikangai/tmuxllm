@@ -558,6 +558,83 @@ async def test_reasoner_cancellable_interrupt_during_retry_returns_none():
     assert state.epoch > reasoning_epoch_before
 
 
+# --- PANE_DEAD handling (§8 known risk #5) ---
+
+
+async def test_reason_loop_synthesizes_done_on_pane_dead_without_llm_call():
+    """A dead pane is a terminal state: the reasoner must short-circuit with a
+    synthetic `done(exit_status='error')` and never call the LLM. Calling the
+    LLM would waste a round-trip on a pane we can't drive anyway."""
+    # FakeLLM with ZERO responses — any call will raise "exhausted".
+    llm = FakeLLM(responses=[])
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PANE_DEAD, payload={"pane": "%0"}))
+    decisions: list = []
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.01,
+    )
+    await asyncio.wait_for(
+        r.reason_loop(on_decision=decisions.append, terminate_on_done=True),
+        timeout=1.0,
+    )
+    assert len(decisions) == 1
+    assert decisions[0].tool_call.name == "done"
+    assert decisions[0].tool_call.args.get("exit_status") == "error"
+    assert "pane" in decisions[0].tool_call.args.get("summary", "").lower()
+
+
+async def test_reason_loop_pane_dead_terminates_even_without_terminate_on_done():
+    """PANE_DEAD is stronger than a user-driven `done`: even with
+    terminate_on_done=False the loop must exit, because we cannot continue
+    reasoning about a dead pane."""
+    llm = FakeLLM(responses=[])
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PANE_DEAD, payload={}))
+    decisions: list = []
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.01,
+    )
+    # Even with terminate_on_done=False, PANE_DEAD must force termination.
+    await asyncio.wait_for(
+        r.reason_loop(on_decision=decisions.append, terminate_on_done=False),
+        timeout=1.0,
+    )
+    assert decisions[0].tool_call.name == "done"
+
+
+async def test_reason_loop_pane_dead_after_evicted_does_not_short_circuit():
+    """If PANE_DEAD has been evicted from the event log (very old), don't
+    spuriously synthesize done — the state log is the source of truth."""
+    # No PANE_DEAD in state → normal LLM flow.
+    llm = FakeLLM(
+        responses=[FakeToolCall(name="done", args={"summary": "ok", "exit_status": "success"})]
+    )
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    decisions: list = []
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.01,
+    )
+    await asyncio.wait_for(
+        r.reason_loop(on_decision=decisions.append, terminate_on_done=True),
+        timeout=1.0,
+    )
+    # LLM WAS called — normal flow.
+    assert decisions[0].tool_call.args.get("exit_status") == "success"
+
+
 async def test_reason_once_cancellable_prefers_consume_when_both_done(monkeypatch):
     """If both consume and watch appear in asyncio.wait's done set (scheduler
     race), consume's Decision must win over returning None."""

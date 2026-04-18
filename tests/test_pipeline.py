@@ -55,6 +55,37 @@ async def test_pipeline_stop_is_clean(short_tmp, tmux_server, pane_id):
     await asyncio.wait_for(task, timeout=2.0)
 
 
+async def test_scan_loop_suppresses_tmux_error_after_pane_death(short_tmp, tmux_server, pane_id):
+    """Once the pane dies, capture-pane in the scan loop raises TmuxError.
+    That must NOT propagate and tear down the TaskGroup — otherwise a PANE_DEAD
+    event from the Poller never reaches the reasoner in a clean state.
+    """
+    t = TmuxClient(socket=tmux_server)
+    sock_path = short_tmp / "agent.sock"
+    await install_pane_hooks(t, pane_id, socket_path=str(sock_path))
+
+    state = AgentState()
+    runner = PipelineRunner(t, pane_id, state, socket_path=str(sock_path))
+    task = asyncio.create_task(runner.run())
+    await runner.ready.wait()
+
+    # Kill the pane (and its session).
+    kill = await asyncio.create_subprocess_exec(
+        "tmux", "-L", tmux_server, "kill-pane", "-t", pane_id,
+    )
+    await kill.wait()
+
+    # Give the scan loop several iterations to observe the dead pane. The
+    # runner should stay alive (waiting for stop()) rather than crash.
+    await asyncio.sleep(0.3)
+    assert not task.done() or task.exception() is None, (
+        f"scan loop should survive pane death; task exc={task.exception()}"
+    )
+
+    runner.stop()
+    await asyncio.wait_for(task, timeout=2.0)
+
+
 async def test_scan_loop_drives_state_tick(short_tmp, tmux_server, pane_id):
     """The 100ms scan loop must call state.tick() so the bucket's max-wait
     watchdog can fire without depending on new drips."""

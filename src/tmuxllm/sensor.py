@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .classifier import Pattern, PatternMatcher
 from .events import Event, Kind, Tier
-from .tmux import TmuxClient
+from .tmux import TmuxClient, TmuxError
 
 _KIND_MAP = {
     "activity": Kind.ACTIVITY,
@@ -129,11 +129,37 @@ class Poller:
                 continue
         return -1
 
+    def _emit_pane_dead(self) -> None:
+        """Emit a one-shot PANE_DEAD event. Called on first tmux failure and
+        the caller returns immediately afterwards — no repeat emissions."""
+        self.on_event(
+            Event(
+                ts=time.time(),
+                tier=Tier.HIGH,
+                kind=Kind.PANE_DEAD,
+                payload={"pane": self.pane},
+            )
+        )
+
     async def run(self) -> None:
-        tty = await self.tmux.pane_tty(self.pane)
+        try:
+            tty = await self.tmux.pane_tty(self.pane)
+        except TmuxError:
+            # Pane was already gone when we started (stale pane_id, tmux
+            # server crashed between agent setup and poll start). Surface
+            # PANE_DEAD so the reasoner can terminate cleanly instead of
+            # letting the TmuxError bubble up through the TaskGroup.
+            self._emit_pane_dead()
+            return
         while not self._stop.is_set():
             now = time.time()
-            cmd = await self.tmux.current_command(self.pane)
+            try:
+                cmd = await self.tmux.current_command(self.pane)
+            except TmuxError:
+                # Any tmux query for a dead pane fails. Emit PANE_DEAD once
+                # and exit; the reasoner will synthesize a `done` decision.
+                self._emit_pane_dead()
+                return
             tpgid = await self._read_tpgid(tty)
             if cmd != self._snap.cmd and self._snap.cmd:
                 self.on_event(

@@ -8,7 +8,7 @@ from .classifier import DEFAULT_PATTERNS, classify_tier
 from .events import Event, Kind
 from .sensor import ActivityRateTracker, HookListener, Poller, RegexScanner
 from .state import AgentState
-from .tmux import TmuxClient
+from .tmux import TmuxClient, TmuxError
 
 
 @dataclass
@@ -52,7 +52,14 @@ class PipelineRunner:
 
         async def scan_loop() -> None:
             while not self._stop.is_set():
-                await scanner.scan_once()
+                try:
+                    await scanner.scan_once()
+                except TmuxError:
+                    # Pane is dead; Poller emits PANE_DEAD and the reasoner
+                    # will terminate. Skip failed scans rather than crashing
+                    # the TaskGroup — we want the PANE_DEAD path to propagate
+                    # cleanly (design §8 known risk #5).
+                    pass
                 self.state.tick(time.monotonic())  # bucket max-wait watchdog
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=0.1)
