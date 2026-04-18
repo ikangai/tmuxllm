@@ -136,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         result = asyncio.run(run_agent(cfg))
+        print(result)
+        return 0
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         return 130
@@ -145,9 +147,6 @@ def main(argv: list[str] | None = None) -> int:
         for leaf in _leaf_exceptions(eg):
             print(f"tmuxllm: {type(leaf).__name__}: {leaf}", file=sys.stderr)
         return 1
-    else:
-        print(result)
-        return 0
     finally:
         if owns_session and not args.keep:
             subprocess.run(
