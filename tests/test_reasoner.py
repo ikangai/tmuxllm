@@ -354,21 +354,22 @@ async def test_reason_loop_priority_bypasses_settling_window():
         state=state,
         build_payload=stub_payload,
         system_prompt="",
-        # Long settling window — if the bypass works, total time should be
-        # dominated by FakeLLM's ~instant stream, not this window.
-        settling_window_s=1.0,
+        # Very long settling window so the bypass/no-bypass cases are clearly
+        # separated. If bypass works, FakeLLM (zero delay) finishes in ms;
+        # if broken, we'd eat the full 5s window.
+        settling_window_s=5.0,
     )
 
     start = asyncio.get_running_loop().time()
     await asyncio.wait_for(
         r.reason_loop(on_decision=lambda _d: None, terminate_on_done=True),
-        timeout=2.0,
+        timeout=6.0,
     )
     elapsed = asyncio.get_running_loop().time() - start
-    # Without bypass, first settling alone is 1.0s. Bypass brings it under 0.3s.
-    assert elapsed < 0.5, (
+    # Wide margin: 5× slack below the 5s window rules out CI-load flake.
+    assert elapsed < 1.0, (
         f"priority bypass failed: reason_loop took {elapsed:.3f}s "
-        f"with settling_window_s=1.0s (should have bypassed)"
+        f"with settling_window_s=5.0s (should have bypassed)"
     )
 
 

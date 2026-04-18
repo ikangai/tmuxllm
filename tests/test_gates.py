@@ -129,6 +129,43 @@ async def test_settling_without_priority_arg_is_unchanged():
     assert 0.04 <= elapsed < 0.2
 
 
+async def test_settling_priority_wins_when_both_interrupt_and_priority_fire(monkeypatch):
+    """Regression: if asyncio.wait puts BOTH tasks in `done` simultaneously
+    (the scheduler can do this), the gate must still recognise the priority
+    signal — not fall through to the interrupt branch and loop. Forces the
+    race by swapping FIRST_COMPLETED for ALL_COMPLETED (the analogue of
+    reasoner's `test_reason_once_cancellable_prefers_consume_when_both_done`).
+    """
+    import tmuxllm.gates as gates_mod
+
+    interrupt = asyncio.Event()
+    priority = asyncio.Event()
+
+    async def bump_both():
+        await asyncio.sleep(0.02)
+        interrupt.set()
+        priority.set()
+
+    real_wait = asyncio.wait
+
+    async def wait_all(tasks, **kwargs):
+        # Keep the timeout but force both tasks to complete before returning.
+        return await real_wait(tasks, return_when=asyncio.ALL_COMPLETED)
+
+    monkeypatch.setattr(gates_mod.asyncio, "wait", wait_all)
+
+    bump_task = asyncio.create_task(bump_both())
+    start = asyncio.get_running_loop().time()
+    await wait_for_settling(interrupt, window_s=1.0, priority=priority)
+    await bump_task
+    elapsed = asyncio.get_running_loop().time() - start
+
+    # Must exit via priority path (both flags cleared); must NOT loop again.
+    assert not priority.is_set()
+    assert not interrupt.is_set()
+    assert elapsed < 0.3, f"both-fired race should short-circuit, got {elapsed}s"
+
+
 async def test_settling_priority_unset_behaves_like_no_priority():
     """An unset priority Event must not cause spurious bypass — the gate still
     waits the full settling window."""

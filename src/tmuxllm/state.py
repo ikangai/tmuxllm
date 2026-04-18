@@ -99,9 +99,13 @@ class AgentState:
         if len(self._log) >= self.max_events:
             self._log.popleft()
         self._log.append((now_mono, ev))
-        if ev.payload.get("priority"):
-            self.priority.set()
         if ev.tier is Tier.HIGH:
+            # Priority signal rides HIGH only — it bypasses settling, which is
+            # meaningless without an epoch bump (the reasoner would fetch a
+            # payload built on unchanged state and get STALE from the
+            # Dispatcher). Tethering to the HIGH branch enforces the invariant.
+            if ev.payload.get("priority"):
+                self.priority.set()
             self._tip(now_mono)
             return
         weight = _WEIGHTS.get(ev.kind, 1.0)

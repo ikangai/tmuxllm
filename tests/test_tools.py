@@ -39,6 +39,17 @@ def test_send_key_enum_matches_named_keys_constant():
     assert set(send_key["input_schema"]["properties"]["key"]["enum"]) == set(NAMED_KEYS)
 
 
+def test_dispatcher_allowed_keys_matches_tool_schema():
+    """Belt-and-braces: the schema enum and the dispatcher's _ALLOWED_KEYS set
+    must derive from the same source. A future refactor that hardcodes either
+    side must trip this test rather than silently drift."""
+    from tmuxllm.dispatcher import _ALLOWED_KEYS
+
+    send_key = next(t for t in TOOL_SCHEMAS if t["name"] == "send_key")
+    schema_enum = frozenset(send_key["input_schema"]["properties"]["key"]["enum"])
+    assert schema_enum == _ALLOWED_KEYS
+
+
 def test_send_signal_has_enum():
     send_signal = next(t for t in TOOL_SCHEMAS if t["name"] == "send_signal")
     sig_prop = send_signal["input_schema"]["properties"]["signal"]

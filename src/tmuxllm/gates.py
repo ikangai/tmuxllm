@@ -26,6 +26,10 @@ async def wait_for_settling(
         raise ValueError(f"window_s must be >= 0, got {window_s}")
 
     if priority is not None and priority.is_set():
+        # Entry bypass. If another push() sets `priority` between these two
+        # clear() calls, that signal rides on the interrupt flag set by the
+        # same push and will be picked up on the next reason_loop iteration's
+        # gate entry — a one-cycle latency, not a lost wake-up.
         priority.clear()
         interrupt.clear()
         return

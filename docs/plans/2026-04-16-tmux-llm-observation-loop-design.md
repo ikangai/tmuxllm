@@ -182,7 +182,7 @@ Bucket parameters are overridable per capability profile (see §7). A slow local
 
 - The bucket lives inside `AgentState` (one per pane, same as `epoch` / `interrupt`).
 - `AgentState.push(event)`:
-  - HIGH tier → append, drain the bucket, epoch++, interrupt.set(). Draining is required: any pending LOW weight would otherwise let the watchdog fire a redundant second wake for the same reasoning cycle.
+  - HIGH tier → append, drain the bucket, epoch++, interrupt.set(). If the event's payload carries `priority=True` (e.g. the `password` pattern), also set `priority.set()` for the settling-gate bypass (see §6). Draining is required: any pending LOW weight would otherwise let the watchdog fire a redundant second wake for the same reasoning cycle. Priority is tethered to the HIGH branch because a bypass without an epoch bump would make the Dispatcher reject the decision as STALE.
   - LOW tier → append, call `bucket.drip(weight, now_mono)`; if it tips, drain, epoch++, interrupt.set().
   - NOISE → drop.
 - The pipeline's existing 100ms scan loop calls `state.tick(now_mono)`, which runs `bucket.poll(now_mono)`; if it tips, epoch++, interrupt.set(). This is how the max-wait watchdog fires without a new drip.
@@ -192,7 +192,9 @@ Bucket parameters are overridable per capability profile (see §7). A slow local
 ```python
 event_log: Deque[Event]          # ring buffer, bounded (layer-2 retention)
 rolling_summary: str             # layer-3, maintained by background compactor
-interrupt_flag: asyncio.Event
+interrupt_flag: asyncio.Event    # set on every epoch bump
+priority: asyncio.Event          # set when a priority-marked HIGH event arrives;
+                                 # consumed by wait_for_settling to bypass (α)
 epoch: int                       # monotonic, ++ on every bucket tip
 bucket: ShishiOdoshiBucket       # low-tier coalescer; see §5 above
 ```
@@ -225,8 +227,9 @@ When Anthropic prompt caching is available, cache-prefix cut at `[SYSTEM][LAYER 
 ```python
 async def reason_loop():
     while not done:
-        # (α) settling gate: don't start a call mid-burst
-        await settled(queue.interrupt_flag, settling_window_ms)
+        # (α) settling gate: don't start a call mid-burst.
+        # Priority signal (sudo Password: etc.) bypasses the window.
+        await settled(queue.interrupt_flag, settling_window_ms, priority=queue.priority)
         queue.interrupt_flag.clear()
         reasoning_epoch = queue.epoch
         payload = build_rich_payload()
@@ -366,6 +369,7 @@ Multi-agent coordinator; session persistence/resume; hook-script message bus (R)
 
 - **60-fps progress bars** bypass the 10 Hz debounce. Needs adaptive throttling on sustained output rate.
 - ~~**Named keys for TUIs**~~ — *addressed 2026-04-18:* split into `send_text(text)` + `send_key(key)`; curated enum of 28 tmux key names (`Enter`, `Escape`, arrows, `Tab`, `PageUp`/`Down`, `Home`/`End`, `IC`/`DC`, `F1`-`F12`); dispatcher validates against the enum. System prompt instructs the LLM to pair `send_text` + `send_key('Enter')` for shell submission.
+- **Modifier combos excluded from `send_key`** — Phase-0 `NAMED_KEYS` intentionally omits `C-x` / `M-x` style combos. `SIGINT` is routed through `send_signal`; other combos (`C-l` redraw, `C-u` clear-line, `C-w` delete-word) are currently unreachable. If a real TUI workload needs them, widen the enum or add a `send_combo` tool.
 - ~~**Fast password echo (sudo)**~~ — *addressed 2026-04-18:* `Pattern` gains an optional `priority: bool` bit; the `password` pattern sets it. `PatternHit.priority` flows into the `PATTERN_MATCH` event payload, which sets `AgentState.priority` (an `asyncio.Event`). `wait_for_settling` accepts an optional `priority` arg that races against `interrupt.wait()` inside the settling window; any priority signal (set at entry or raised mid-wait) returns immediately with both flags cleared, bypassing the (α) gate.
 - **Malformed tool-calls from small local models** — parser-retry loop around finalize.
 - **Pane death** — Sensor watches for `pane_dead`; Reasoner surfaces `done(status=PANE_DIED)`.

@@ -63,6 +63,22 @@ async def test_non_priority_event_does_not_set_priority_flag():
     assert not s.priority.is_set()
 
 
+async def test_low_tier_priority_event_does_not_set_priority_flag():
+    """Priority bypass only makes sense when epoch also advances — a LOW-tier
+    event with priority=True would let the reasoner wake without a fresh
+    epoch, so the Dispatcher would reject the decision as STALE. Priority
+    must only ride HIGH-tier events."""
+    s = AgentState()
+    ev = Event(
+        ts=0,
+        tier=Tier.LOW,
+        kind=Kind.ACTIVITY,
+        payload={"priority": True, "rate_hz": 1},
+    )
+    s.push(ev)
+    assert not s.priority.is_set()
+
+
 async def test_noise_priority_event_is_still_dropped():
     """A NOISE event with priority=True must still be dropped — priority doesn't
     override noise filtering. (Defence against a misconfigured pattern.)"""
