@@ -82,7 +82,7 @@ session. See the design doc §4 for module responsibilities and invariants.
 
 ### Security
 
-LLM gets arbitrary shell access through `send_keys`. Sandboxing (container,
+LLM gets arbitrary shell access through `send_text` / `send_key`. Sandboxing (container,
 dedicated tmux server, user namespace) is the deployer's responsibility, not the
 library's. Plan docs and the eventual README should say so prominently.
 

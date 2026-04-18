@@ -11,6 +11,9 @@ from typing import Protocol, runtime_checkable
 from .reasoner import Decision
 from .state import AgentState
 from .tmux import TmuxClient
+from .tools import NAMED_KEYS
+
+_ALLOWED_KEYS: frozenset[str] = frozenset(NAMED_KEYS)
 
 
 class DispatchResult(Enum):
@@ -22,7 +25,8 @@ class DispatchResult(Enum):
 
 @runtime_checkable
 class PaneExecutor(Protocol):
-    async def send_keys(self, keys: str) -> None: ...
+    async def send_text(self, text: str) -> None: ...
+    async def send_key(self, key: str) -> None: ...
     async def send_signal(self, sig: str) -> None: ...
 
 
@@ -44,8 +48,18 @@ class Dispatcher:
         tc = decision.tool_call
         try:
             match tc.name:
-                case "send_keys":
-                    await self.executor.send_keys(tc.args["keys"])
+                case "send_text":
+                    await self.executor.send_text(tc.args["text"])
+                    return DispatchResult.EXECUTED
+                case "send_key":
+                    key = tc.args["key"]
+                    # Defensive: the schema enum blocks typos for providers that
+                    # honour JSON Schema, but OpenAI-dialect streaming doesn't
+                    # always validate — don't pass attacker-controlled strings
+                    # through to tmux's send-keys.
+                    if key not in _ALLOWED_KEYS:
+                        return DispatchResult.UNKNOWN_TOOL
+                    await self.executor.send_key(key)
                     return DispatchResult.EXECUTED
                 case "send_signal":
                     await self.executor.send_signal(tc.args["signal"])
@@ -66,11 +80,15 @@ class Dispatcher:
 class TmuxPaneExecutor:
     """PaneExecutor backed by a real tmux pane.
 
-    send_keys: if the text ends in \\r, split into a literal send + an Enter
-    key-press so tmux's send-keys treats it as command submission rather than
-    a bare carriage return character.
+    send_text: literal-mode typing via `tmux send-keys -l`. Does NOT submit —
+    the LLM must follow with send_key('Enter') to execute a shell command.
+    This replaces the old send_keys-with-trailing-\\r hack: text and key
+    semantics are now cleanly separated (design §8 named-keys split).
 
-    send_signal: read the tty's foreground process group (tpgid) via `ps`.
+    send_key: named tmux keys (Enter, Escape, arrows, F1-F12, ...). Routes
+    through `tmux send-keys` without `-l` so names are interpreted.
+
+    send_signal: reads the tty's foreground process group (tpgid) via `ps`.
     If it's still the shell's own pid, there's nothing running to interrupt;
     otherwise killpg(tpgid, signum) targets the foreground pgroup only,
     leaving the shell alone.
@@ -80,20 +98,14 @@ class TmuxPaneExecutor:
     pane: str
     shell_pid: int
 
-    async def send_keys(self, keys: str) -> None:
-        # Some providers (notably Claude via OpenRouter's OpenAI-shaped
-        # function-call JSON) emit the submit marker as the two-char literal
-        # `\r` (backslash-r) instead of a real CR. Normalise both shapes to a
-        # real CR here so the pane contract stays "trailing CR = submit".
-        if keys.endswith(("\\r", "\\n")):
-            keys = keys[:-2] + "\r"
-        if keys.endswith(("\r", "\n")):
-            literal = keys[:-1]
-            if literal:
-                await self.tmux.send_keys(self.pane, literal)
-            await self.tmux.send_enter(self.pane)
-        else:
-            await self.tmux.send_keys(self.pane, keys)
+    async def send_text(self, text: str) -> None:
+        # Empty text would pass -l "" to tmux which errors; no-op instead.
+        if not text:
+            return
+        await self.tmux.send_keys(self.pane, text)
+
+    async def send_key(self, key: str) -> None:
+        await self.tmux.send_named_key(self.pane, key)
 
     async def _read_tpgid(self, tty: str) -> int:
         proc = await asyncio.create_subprocess_exec(

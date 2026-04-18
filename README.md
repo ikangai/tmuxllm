@@ -97,7 +97,7 @@ find .venv -type d -name "* 2" -exec rm -rf {} +
 
 ## Security
 
-**The LLM has a full shell.** Every `send_keys` call runs whatever text the
+**The LLM has a full shell.** Every `send_text` / `send_key` call runs whatever text the
 model produced, as your user, with access to your files, your network, and
 your credentials. This MVP does **no** sandboxing — that's the deployer's
 problem.

@@ -1,9 +1,9 @@
-from tmuxllm.tools import TOOL_SCHEMAS
+from tmuxllm.tools import NAMED_KEYS, TOOL_SCHEMAS
 
 
 def test_tool_schema_shape():
     names = {t["name"] for t in TOOL_SCHEMAS}
-    assert names == {"send_keys", "send_signal", "wait", "observe", "done"}
+    assert names == {"send_text", "send_key", "send_signal", "wait", "observe", "done"}
 
 
 def test_each_tool_has_required_fields():
@@ -14,10 +14,29 @@ def test_each_tool_has_required_fields():
         assert t["input_schema"]["type"] == "object"
 
 
-def test_send_keys_requires_keys():
-    send_keys = next(t for t in TOOL_SCHEMAS if t["name"] == "send_keys")
-    assert send_keys["input_schema"]["required"] == ["keys"]
-    assert "keys" in send_keys["input_schema"]["properties"]
+def test_send_text_requires_text():
+    send_text = next(t for t in TOOL_SCHEMAS if t["name"] == "send_text")
+    assert send_text["input_schema"]["required"] == ["text"]
+    assert "text" in send_text["input_schema"]["properties"]
+
+
+def test_send_key_requires_key_with_enum():
+    send_key = next(t for t in TOOL_SCHEMAS if t["name"] == "send_key")
+    assert send_key["input_schema"]["required"] == ["key"]
+    prop = send_key["input_schema"]["properties"]["key"]
+    assert prop["type"] == "string"
+    # Enum must include the common TUI navigation keys the design doc calls out,
+    # plus Enter (submit) and Escape (cancel). Providers that honour JSON Schema
+    # enum validation will reject typos at the tool-use site.
+    enum = set(prop["enum"])
+    for required in ("Enter", "Escape", "Tab", "BSpace", "Up", "Down", "F3"):
+        assert required in enum, f"{required!r} missing from send_key enum"
+
+
+def test_send_key_enum_matches_named_keys_constant():
+    """The dispatcher validates against NAMED_KEYS; schema and dispatcher must agree."""
+    send_key = next(t for t in TOOL_SCHEMAS if t["name"] == "send_key")
+    assert set(send_key["input_schema"]["properties"]["key"]["enum"]) == set(NAMED_KEYS)
 
 
 def test_send_signal_has_enum():

@@ -8,12 +8,12 @@ async def stub_payload() -> dict:
 
 
 async def test_reasoner_calls_llm_and_records_tool_call():
-    llm = FakeLLM(responses=[FakeToolCall(name="send_keys", args={"keys": "ls\r"})])
+    llm = FakeLLM(responses=[FakeToolCall(name="send_text", args={"text": "ls"})])
     state = AgentState()
     r = Reasoner(llm=llm, state=state, build_payload=stub_payload, system_prompt="you are")
     decision = await r.reason_once()
-    assert decision.tool_call.name == "send_keys"
-    assert decision.tool_call.args == {"keys": "ls\r"}
+    assert decision.tool_call.name == "send_text"
+    assert decision.tool_call.args == {"text": "ls"}
     assert decision.reasoning_epoch == state.epoch
 
 

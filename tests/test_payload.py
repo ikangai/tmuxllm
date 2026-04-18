@@ -67,7 +67,7 @@ async def test_payload_serialisable_as_json(tmux_server, pane_id):
     t = TmuxClient(socket=tmux_server)
     state = AgentState()
     state.push(Event(ts=1.0, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"to": "x"}))
-    history = [ActionRecord(ts=0.0, epoch=0, tool="send_keys", args={"keys": "ls\r"})]
+    history = [ActionRecord(ts=0.0, epoch=0, tool="send_text", args={"text": "ls"})]
     payload = await build_rich_payload(
         tmux=t, pane=pane_id, state=state, action_history=history, goal="x"
     )

@@ -17,12 +17,14 @@ from .state import AgentState
 from .tmux import TmuxClient
 
 _DEFAULT_SYSTEM_PROMPT = (
-    "You drive a shell via a tmux pane. Use send_keys to enter commands "
-    "(remember to trail with '\\r' to submit). Use send_signal to interrupt "
-    "a running foreground process. Use wait when the pane is mid-task. Use "
-    "observe to re-check without doing anything. Use done when the goal is "
-    "reached or is clearly unreachable, with exit_status='success' or "
-    "'failure' and a short summary."
+    "You drive a shell via a tmux pane. Use send_text to type literal "
+    "characters (this does NOT submit). Use send_key to press a named key "
+    "like Enter (submit), Escape (cancel), Tab/Up/Down/PageUp/F-keys (TUI "
+    "navigation). Typical shell command: send_text('ls -la'), then "
+    "send_key('Enter'). Use send_signal to interrupt a running foreground "
+    "process. Use wait when the pane is mid-task. Use observe to re-check "
+    "without doing anything. Use done when the goal is reached or is clearly "
+    "unreachable, with exit_status='success' or 'failure' and a short summary."
 )
 
 

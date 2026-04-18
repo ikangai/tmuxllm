@@ -38,14 +38,14 @@ async def test_fake_llm_cancellation():
 async def test_fake_llm_multiple_calls_drain_responses():
     fake = FakeLLM(
         responses=[
-            FakeToolCall(name="send_keys", args={"keys": "ls\r"}),
+            FakeToolCall(name="send_text", args={"text": "ls"}),
             FakeToolCall(name="done", args={"summary": "ok", "exit_status": "success"}),
         ]
     )
     # First call
     async for _ in fake.stream(messages=[], tools=[]):
         pass
-    assert fake.last_tool_call.name == "send_keys"
+    assert fake.last_tool_call.name == "send_text"
     # Second call
     async for _ in fake.stream(messages=[], tools=[]):
         pass

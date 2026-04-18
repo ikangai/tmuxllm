@@ -14,8 +14,11 @@ class StubExec:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
 
-    async def send_keys(self, keys: str) -> None:
-        self.calls.append(("keys", keys))
+    async def send_text(self, text: str) -> None:
+        self.calls.append(("text", text))
+
+    async def send_key(self, key: str) -> None:
+        self.calls.append(("key", key))
 
     async def send_signal(self, sig: str) -> None:
         self.calls.append(("sig", sig))
@@ -28,12 +31,12 @@ async def test_dispatcher_accepts_when_epoch_fresh():
     d = Dispatcher(state=state, executor=stub)
 
     decision = Decision(
-        tool_call=FakeToolCall("send_keys", {"keys": "ls\r"}),
+        tool_call=FakeToolCall("send_text", {"text": "ls"}),
         reasoning_epoch=state.epoch,
     )
     result = await d.submit(decision)
     assert result is DispatchResult.EXECUTED
-    assert stub.calls == [("keys", "ls\r")]
+    assert stub.calls == [("text", "ls")]
 
 
 async def test_dispatcher_rejects_stale_epoch():
@@ -43,11 +46,55 @@ async def test_dispatcher_rejects_stale_epoch():
     d = Dispatcher(state=state, executor=stub)
 
     decision = Decision(
-        tool_call=FakeToolCall("send_keys", {"keys": "ls\r"}),
+        tool_call=FakeToolCall("send_text", {"text": "ls"}),
         reasoning_epoch=state.epoch - 1,
     )
     result = await d.submit(decision)
     assert result is DispatchResult.STALE
+    assert stub.calls == []
+
+
+async def test_dispatcher_routes_send_key():
+    state = AgentState()
+    stub = StubExec()
+    d = Dispatcher(state=state, executor=stub)
+
+    decision = Decision(
+        tool_call=FakeToolCall("send_key", {"key": "Enter"}),
+        reasoning_epoch=state.epoch,
+    )
+    result = await d.submit(decision)
+    assert result is DispatchResult.EXECUTED
+    assert stub.calls == [("key", "Enter")]
+
+
+async def test_dispatcher_rejects_send_key_outside_enum():
+    """Defense in depth: a bogus key name (typo, injection) must not reach tmux."""
+    state = AgentState()
+    stub = StubExec()
+    d = Dispatcher(state=state, executor=stub)
+
+    decision = Decision(
+        tool_call=FakeToolCall("send_key", {"key": "NotARealKey"}),
+        reasoning_epoch=state.epoch,
+    )
+    result = await d.submit(decision)
+    assert result is DispatchResult.UNKNOWN_TOOL
+    assert stub.calls == []
+
+
+async def test_dispatcher_legacy_send_keys_is_unknown_tool():
+    """Legacy `send_keys` tool name no longer routes — split into send_text/send_key."""
+    state = AgentState()
+    stub = StubExec()
+    d = Dispatcher(state=state, executor=stub)
+
+    decision = Decision(
+        tool_call=FakeToolCall("send_keys", {"keys": "ls\r"}),
+        reasoning_epoch=state.epoch,
+    )
+    result = await d.submit(decision)
+    assert result is DispatchResult.UNKNOWN_TOOL
     assert stub.calls == []
 
 
@@ -124,14 +171,28 @@ async def test_dispatcher_stale_done_returns_stale_not_done():
     assert result is DispatchResult.STALE
 
 
-async def test_dispatcher_send_keys_missing_arg_returns_unknown_tool():
-    """Malformed tool args (missing `keys`) must not crash the loop."""
+async def test_dispatcher_send_text_missing_arg_returns_unknown_tool():
+    """Malformed tool args (missing `text`) must not crash the loop."""
     state = AgentState()
     stub = StubExec()
     d = Dispatcher(state=state, executor=stub)
 
     decision = Decision(
-        tool_call=FakeToolCall("send_keys", {}),
+        tool_call=FakeToolCall("send_text", {}),
+        reasoning_epoch=state.epoch,
+    )
+    result = await d.submit(decision)
+    assert result is DispatchResult.UNKNOWN_TOOL
+    assert stub.calls == []
+
+
+async def test_dispatcher_send_key_missing_arg_returns_unknown_tool():
+    state = AgentState()
+    stub = StubExec()
+    d = Dispatcher(state=state, executor=stub)
+
+    decision = Decision(
+        tool_call=FakeToolCall("send_key", {}),
         reasoning_epoch=state.epoch,
     )
     result = await d.submit(decision)
@@ -180,10 +241,12 @@ async def _poll_until(predicate, *, timeout: float = 2.0, interval: float = 0.02
 
 
 @pytest.mark.tmux
-async def test_tmux_executor_send_keys_with_enter_runs_command(tmux_server, pane_id):
+async def test_tmux_executor_send_text_then_enter_runs_command(tmux_server, pane_id):
+    """The composed send_text + send_key(Enter) flow submits a command."""
     t = TmuxClient(socket=tmux_server)
     exe = TmuxPaneExecutor(tmux=t, pane=pane_id, shell_pid=await t.pane_pid(pane_id))
-    await exe.send_keys("echo dispatched\r")
+    await exe.send_text("echo dispatched")
+    await exe.send_key("Enter")
 
     async def saw_output():
         text = await t.capture_pane(pane_id)
@@ -193,24 +256,68 @@ async def test_tmux_executor_send_keys_with_enter_runs_command(tmux_server, pane
 
 
 @pytest.mark.tmux
-async def test_tmux_executor_send_keys_without_enter_is_literal(tmux_server, pane_id):
-    """No trailing \\r → text is typed but not executed."""
+async def test_tmux_executor_send_text_is_literal(tmux_server, pane_id):
+    """send_text types, it does NOT submit even when a trailing \\r is present —
+    the old auto-submit hack is gone. send_key('Enter') is the explicit submit."""
     t = TmuxClient(socket=tmux_server)
     exe = TmuxPaneExecutor(tmux=t, pane=pane_id, shell_pid=await t.pane_pid(pane_id))
-    await exe.send_keys("echo unrun")
+    await exe.send_text("echo unrun")
 
     async def saw_literal():
         text = await t.capture_pane(pane_id)
         return "echo unrun" in text
 
     await _poll_until(saw_literal, timeout=2.0)
-    # And "unrun" standalone (the echo output) should NOT appear.
+    # Without Enter, echo should NOT have produced its own output line.
     text = await t.capture_pane(pane_id)
-    # The literal "echo unrun" is in the buffer once; echo's stdout would put
-    # "unrun" on its own next line. Detect that by looking for a line that is
-    # exactly "unrun" (no "echo " prefix on it).
     lines = [ln.strip() for ln in text.splitlines()]
     assert "unrun" not in lines, "command should not have executed without Enter"
+
+
+async def test_tmux_executor_send_text_does_not_split_trailing_cr():
+    """Regression guard: executor's send_text must NOT reimplement the old
+    trailing-\\r→Enter split. It forwards the text to `tmux send-keys -l` in a
+    single call — no second send_enter. (A real CR byte in the text will still
+    be interpreted as submit by the terminal itself; that's the terminal's
+    layer, not ours, and the LLM is steered away from it by the system prompt.)"""
+
+    class RecordingTmux:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, ...]] = []
+
+        async def send_keys(self, pane: str, text: str) -> None:
+            self.calls.append(("send_keys", pane, text))
+
+        async def send_enter(self, pane: str) -> None:
+            self.calls.append(("send_enter", pane))
+
+        async def send_named_key(self, pane: str, key: str) -> None:
+            self.calls.append(("send_named_key", pane, key))
+
+    rec = RecordingTmux()
+    exe = TmuxPaneExecutor(tmux=rec, pane="%0", shell_pid=123)  # type: ignore[arg-type]
+    await exe.send_text("echo ls\r")
+    # Exactly one call to the tmux layer, no Enter injected by the executor.
+    assert rec.calls == [("send_keys", "%0", "echo ls\r")]
+
+
+@pytest.mark.tmux
+async def test_tmux_executor_send_key_escape(tmux_server, pane_id):
+    """Named keys beyond Enter must route. Escape is the minimum TUI test —
+    it's byte 0x1b and a pre-split send_keys hack couldn't produce it."""
+    t = TmuxClient(socket=tmux_server)
+    exe = TmuxPaneExecutor(tmux=t, pane=pane_id, shell_pid=await t.pane_pid(pane_id))
+    # No way to easily observe Escape in a bare shell, so the assertion is just
+    # "didn't raise" — the send_text/send_key protocol covers routing itself.
+    await exe.send_key("Escape")
+
+
+@pytest.mark.tmux
+async def test_tmux_executor_send_text_empty_is_noop(tmux_server, pane_id):
+    """Empty string must not crash tmux (tmux rejects send-keys -l "")."""
+    t = TmuxClient(socket=tmux_server)
+    exe = TmuxPaneExecutor(tmux=t, pane=pane_id, shell_pid=await t.pane_pid(pane_id))
+    await exe.send_text("")  # must not raise
 
 
 @pytest.mark.tmux
@@ -263,7 +370,8 @@ async def test_tmux_executor_send_signal_interrupts_foreground(tmux_server, pane
     exe = TmuxPaneExecutor(tmux=t, pane=pane_id, shell_pid=shell_pid)
 
     # Start a long-running foreground process.
-    await exe.send_keys("sleep 30\r")
+    await exe.send_text("sleep 30")
+    await exe.send_key("Enter")
 
     async def sleep_is_foreground():
         cmd = await t.current_command(pane_id)

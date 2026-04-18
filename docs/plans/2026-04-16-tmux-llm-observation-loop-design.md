@@ -262,7 +262,8 @@ def submit(tool_call, reasoning_epoch):
 
 ### Tool translation
 
-- `send_keys(keys)` → `tmux send-keys -l -t $pane '{keys}'` (`-l` literal; needed for `$`, `;`, etc.)
+- `send_text(text)` → `tmux send-keys -l -t $pane '{text}'` (`-l` literal; needed for `$`, `;`, etc.). Does NOT submit.
+- `send_key(key)` → `tmux send-keys -t $pane '{key}'` (no `-l`, so tmux interprets named keys: `Enter`, `Escape`, `Up`, `Tab`, `F1`..`F12`, ...). Dispatcher validates `key` against a curated enum before forwarding.
 - `send_signal(name)` → `kill -s {name} -- -{foreground_pgid}` (signals the process group, not just the pid)
 - `wait(ms)` → no-op; Reasoner just loops
 - `wait(until_event=kind)` → suspends Reasoner until matching event fires
@@ -347,7 +348,7 @@ The payload builder reads this profile and degrades gracefully: small local mode
 - Rich payload — **always full, no diff yet**
 - Deterministic compactor (x) only; **Haiku fallback deferred**
 - **Anthropic-only** provider; capability infra in place, one profile populated
-- Core tools: `send_keys` / `send_signal` / `wait` / `done`
+- Core tools: `send_text` / `send_key` / `send_signal` / `wait` / `done`
 
 ### Phase 1 (multi-provider + polish)
 
@@ -364,7 +365,7 @@ Multi-agent coordinator; session persistence/resume; hook-script message bus (R)
 ### Known risks / open details
 
 - **60-fps progress bars** bypass the 10 Hz debounce. Needs adaptive throttling on sustained output rate.
-- **Named keys for TUIs** — `tmux send-keys -l` is literal-only. Split into `send_text(literal)` + `send_key(named)` (e.g. `Escape`, `F3`, `Up`) in the toolset.
+- ~~**Named keys for TUIs**~~ — *addressed 2026-04-18:* split into `send_text(text)` + `send_key(key)`; curated enum of 28 tmux key names (`Enter`, `Escape`, arrows, `Tab`, `PageUp`/`Down`, `Home`/`End`, `IC`/`DC`, `F1`-`F12`); dispatcher validates against the enum. System prompt instructs the LLM to pair `send_text` + `send_key('Enter')` for shell submission.
 - **Fast password echo (sudo)** — short echo windows. `Password:` regex may need a priority path that commits immediately, bypassing (α) settling.
 - **Malformed tool-calls from small local models** — parser-retry loop around finalize.
 - **Pane death** — Sensor watches for `pane_dead`; Reasoner surfaces `done(status=PANE_DIED)`.
@@ -391,3 +392,5 @@ Ready to set up for implementation. See §8 "recommended build order" as the exe
 ## Changelog
 
 - **2026-04-18** — Added decision 11 (low-tier wake-up policy: Shishi-odoshi leaky bucket + max-wait). Inline edits to §3 decision log, §4 data flow + invariants, §5 classifier tier table, §5 new "Shishi-odoshi bucket" subsection, §5 queue internals. Rationale: the prior "`alert-activity` alone → coalesce (low)" rule silently dropped wake-ups for subthreshold streams of meaningful change. The bucket gives that coalescence explicit, tunable semantics with a starvation guarantee.
+- **2026-04-18** — Implemented adaptive throttling (§8 known risk #1) via `ActivityRateTracker` — per-pane sliding-window `rate_hz` now stamped on ACTIVITY events so the classifier's existing `> 10 Hz → NOISE` rule actually fires.
+- **2026-04-18** — Split `send_keys` tool into `send_text(text)` + `send_key(key)` (§6 tool translation, §8 known risk #2). Dispatcher validates `key` against a curated enum of 28 tmux key names. Old trailing-`\r`→Enter hack removed from `TmuxPaneExecutor`; submission is now explicit via `send_key('Enter')`.

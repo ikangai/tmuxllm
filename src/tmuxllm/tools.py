@@ -1,14 +1,64 @@
+# Named keys accepted by tmux `send-keys` without the `-l` literal flag.
+# Curated for common TUI / shell needs: submission (Enter), cancellation
+# (Escape), navigation (arrows, Page/Home/End/Tab), editing (BSpace, IC, DC),
+# function keys. Modifier combos (C-x, M-x) are intentionally excluded —
+# SIGINT goes through send_signal; other modifier use cases are rare in our
+# target workloads and keeping the set tight reduces LLM hallucination.
+NAMED_KEYS: tuple[str, ...] = (
+    "Enter",
+    "Tab",
+    "BTab",
+    "BSpace",
+    "Escape",
+    "Space",
+    "Up",
+    "Down",
+    "Left",
+    "Right",
+    "PageUp",
+    "PageDown",
+    "Home",
+    "End",
+    "IC",
+    "DC",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+)
+
+
 TOOL_SCHEMAS: list[dict] = [
     {
-        "name": "send_keys",
+        "name": "send_text",
         "description": (
-            "Type literal characters into the pane (no named keys like Enter). "
-            "Use a separate send_keys with '\\r' if you need to submit."
+            "Type literal characters into the pane. Does NOT submit the line — "
+            "follow with send_key(key='Enter') to run a shell command."
         ),
         "input_schema": {
             "type": "object",
-            "properties": {"keys": {"type": "string"}},
-            "required": ["keys"],
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "send_key",
+        "description": (
+            "Press one named key (Enter to submit, Escape to cancel, arrows / "
+            "Tab / PageUp / F-keys for TUI navigation)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"key": {"type": "string", "enum": list(NAMED_KEYS)}},
+            "required": ["key"],
         },
     },
     {
