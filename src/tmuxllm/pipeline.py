@@ -55,10 +55,14 @@ class PipelineRunner:
                 try:
                     await scanner.scan_once()
                 except TmuxError:
-                    # Pane is dead; Poller emits PANE_DEAD and the reasoner
-                    # will terminate. Skip failed scans rather than crashing
-                    # the TaskGroup — we want the PANE_DEAD path to propagate
-                    # cleanly (design §8 known risk #5).
+                    # Pane is dead (or tmux is transiently unhappy). Poller
+                    # is the single source of PANE_DEAD truth — we MUST NOT
+                    # emit a duplicate here. Swallow silently; a transient
+                    # error resolves on the next 100ms tick, and a real
+                    # pane death is already routed through the Poller path.
+                    # Without this suppression, TmuxError propagates through
+                    # the TaskGroup and tears everything down before the
+                    # reasoner gets to synthesise its `done` (§8 risk #5).
                     pass
                 self.state.tick(time.monotonic())  # bucket max-wait watchdog
                 try:

@@ -79,6 +79,37 @@ async def test_low_tier_priority_event_does_not_set_priority_flag():
     assert not s.priority.is_set()
 
 
+async def test_pane_dead_flag_initially_false():
+    s = AgentState()
+    assert s.pane_dead is False
+
+
+async def test_pane_dead_event_sets_sticky_flag():
+    """PANE_DEAD is a terminal state; the flag is the reasoner's termination
+    signal and must survive subsequent events that push PANE_DEAD out of the
+    bounded event log."""
+    s = AgentState()
+    s.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PANE_DEAD, payload={}))
+    assert s.pane_dead is True
+
+
+async def test_pane_dead_flag_survives_event_log_eviction():
+    s = AgentState(max_events=3)
+    s.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PANE_DEAD, payload={}))
+    # Flood the log past its bound so PANE_DEAD gets evicted.
+    for i in range(5):
+        s.push(Event(ts=i + 1, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    assert not any(e.kind is Kind.PANE_DEAD for e in s.recent_events())
+    # Flag stays set.
+    assert s.pane_dead is True
+
+
+async def test_non_pane_dead_event_does_not_set_flag():
+    s = AgentState()
+    s.push(mk(Kind.PROMPT_READY, Tier.HIGH))
+    assert s.pane_dead is False
+
+
 async def test_noise_priority_event_is_still_dropped():
     """A NOISE event with priority=True must still be dropped — priority doesn't
     override noise filtering. (Defence against a misconfigured pattern.)"""

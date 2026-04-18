@@ -610,10 +610,9 @@ async def test_reason_loop_pane_dead_terminates_even_without_terminate_on_done()
     assert decisions[0].tool_call.name == "done"
 
 
-async def test_reason_loop_pane_dead_after_evicted_does_not_short_circuit():
-    """If PANE_DEAD has been evicted from the event log (very old), don't
-    spuriously synthesize done — the state log is the source of truth."""
-    # No PANE_DEAD in state → normal LLM flow.
+async def test_reason_loop_no_pane_dead_flag_runs_normal_flow():
+    """Control: with no PANE_DEAD in state, the reasoner runs the normal
+    LLM flow and uses the model's own `done` decision."""
     llm = FakeLLM(
         responses=[FakeToolCall(name="done", args={"summary": "ok", "exit_status": "success"})]
     )
@@ -633,6 +632,78 @@ async def test_reason_loop_pane_dead_after_evicted_does_not_short_circuit():
     )
     # LLM WAS called — normal flow.
     assert decisions[0].tool_call.args.get("exit_status") == "success"
+
+
+async def test_reason_loop_pane_dead_termination_survives_log_eviction():
+    """Regression: PANE_DEAD termination must not depend on the event staying
+    in the log. A burst of >max_events HIGH events after PANE_DEAD would
+    otherwise push it out of the ring buffer and leave the reasoner looping
+    forever. The sticky `state.pane_dead` flag fixes that."""
+    llm = FakeLLM(responses=[])
+    state = AgentState(max_events=4)  # tiny log so we can force eviction
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PANE_DEAD, payload={}))
+    # Flood past the log bound; PANE_DEAD gets evicted.
+    for i in range(10):
+        state.push(
+            Event(ts=i + 1, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={})
+        )
+    assert not any(ev.kind is Kind.PANE_DEAD for ev in state.recent_events()), (
+        "precondition: PANE_DEAD should have been evicted"
+    )
+    assert state.pane_dead, "flag must survive eviction"
+
+    decisions: list = []
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.01,
+    )
+    await asyncio.wait_for(
+        r.reason_loop(on_decision=decisions.append, terminate_on_done=True),
+        timeout=1.0,
+    )
+    assert decisions[0].tool_call.name == "done"
+
+
+async def test_reason_loop_pane_dead_arriving_during_settling_skips_llm_call():
+    """Race: PANE_DEAD lands after reason_loop enters wait_for_settling but
+    before the next top-of-loop check. The check must sit AFTER settling so
+    the LLM call is skipped — otherwise we'd waste a round-trip AND (worse)
+    the LLM's send_text would hit the dead pane and raise TmuxError out of
+    the on_decision callback, crashing the TaskGroup."""
+    # FakeLLM with zero responses — calling it raises "exhausted".
+    llm = FakeLLM(responses=[])
+    state = AgentState()
+    # Prime a non-PANE_DEAD HIGH event so the settling wait activates.
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    decisions: list = []
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.2,  # enough time to fire PANE_DEAD mid-wait
+    )
+
+    async def pane_dies_during_settling():
+        # Wait into the settling window, then fire PANE_DEAD.
+        await asyncio.sleep(0.05)
+        state.push(Event(ts=1, tier=Tier.HIGH, kind=Kind.PANE_DEAD, payload={}))
+
+    async with asyncio.TaskGroup() as tg:
+        tg.create_task(pane_dies_during_settling())
+        tg.create_task(
+            asyncio.wait_for(
+                r.reason_loop(on_decision=decisions.append, terminate_on_done=True),
+                timeout=2.0,
+            )
+        )
+
+    assert len(decisions) == 1
+    assert decisions[0].tool_call.name == "done"
+    assert decisions[0].tool_call.args.get("exit_status") == "error"
 
 
 async def test_reason_once_cancellable_prefers_consume_when_both_done(monkeypatch):

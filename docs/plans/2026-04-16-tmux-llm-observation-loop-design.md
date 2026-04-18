@@ -118,6 +118,7 @@ Starting curated set: `Password:`, `[y/N]`, `(y/n)`, `(gdb)`, `>>>`, `error:`, `
 |---|---|---|
 | `cmd_change` / `prompt_ready` / `tool_started` / `mode_change` / `bell` / `pattern_match` | **high** | instant tip (epoch++, interrupt) |
 | `alert-silence` | **high** | instant tip, also arms commit-gate settling |
+| `pane_dead` | **high** | instant tip + sets sticky `AgentState.pane_dead`; reasoner short-circuits (§6) |
 | `alert-activity` alone | **low** | drip into Shishi-odoshi bucket (see below) |
 | activity > 10 Hz, cursor-only escapes, resizes | **noise** | drop before bucket |
 
@@ -195,6 +196,9 @@ rolling_summary: str             # layer-3, maintained by background compactor
 interrupt_flag: asyncio.Event    # set on every epoch bump
 priority: asyncio.Event          # set when a priority-marked HIGH event arrives;
                                  # consumed by wait_for_settling to bypass (α)
+pane_dead: bool                  # sticky; set on first PANE_DEAD event; reason_loop
+                                 # terminates. Flag-based (not log-scan) so that a
+                                 # post-death event burst can't evict the signal.
 epoch: int                       # monotonic, ++ on every bucket tip
 bucket: ShishiOdoshiBucket       # low-tier coalescer; see §5 above
 ```
@@ -230,6 +234,12 @@ async def reason_loop():
         # (α) settling gate: don't start a call mid-burst.
         # Priority signal (sudo Password: etc.) bypasses the window.
         await settled(queue.interrupt_flag, settling_window_ms, priority=queue.priority)
+        # PANE_DEAD short-circuit: if the pane died (Sensor set
+        # queue.pane_dead), synthesise done(exit_status="error") and
+        # terminate — skip the LLM call entirely so we don't send to a
+        # dead pane and crash the TaskGroup (§8 known risk #5).
+        if queue.pane_dead:
+            synthesise_done_and_return()
         queue.interrupt_flag.clear()
         reasoning_epoch = queue.epoch
         payload = build_rich_payload()
@@ -372,7 +382,7 @@ Multi-agent coordinator; session persistence/resume; hook-script message bus (R)
 - **Modifier combos excluded from `send_key`** — Phase-0 `NAMED_KEYS` intentionally omits `C-x` / `M-x` style combos. `SIGINT` is routed through `send_signal`; other combos (`C-l` redraw, `C-u` clear-line, `C-w` delete-word) are currently unreachable. If a real TUI workload needs them, widen the enum or add a `send_combo` tool.
 - ~~**Fast password echo (sudo)**~~ — *addressed 2026-04-18:* `Pattern` gains an optional `priority: bool` bit; the `password` pattern sets it. `PatternHit.priority` flows into the `PATTERN_MATCH` event payload, which sets `AgentState.priority` (an `asyncio.Event`). `wait_for_settling` accepts an optional `priority` arg that races against `interrupt.wait()` inside the settling window; any priority signal (set at entry or raised mid-wait) returns immediately with both flags cleared, bypassing the (α) gate.
 - ~~**Malformed tool-calls from small local models**~~ — *addressed 2026-04-18:* `Reasoner.max_parser_retries` (default 1) wraps the stream-consume loop. When `llm.py`'s LiteLLM adapter falls back to `{"_raw": <bytes>}` on JSON parse failure, the reasoner appends an assistant-turn describing the malformed call + a user-turn asking for a valid retry, and re-streams. Retries reuse the same watch-interrupt task so an event landing mid-retry abandons the cycle. Exhausted retries degrade to `observe` with a diagnostic note (no garbage reaches the Dispatcher).
-- ~~**Pane death**~~ — *addressed 2026-04-18:* Poller catches `TmuxError` on both startup (`pane_tty`) and the per-iteration `current_command` call, emits a one-shot `PANE_DEAD` event (HIGH tier, `payload={"pane": ...}`) and returns. Pipeline's scan loop suppresses `TmuxError` from `capture-pane` so the TaskGroup doesn't crash before PANE_DEAD propagates. Reasoner.reason_loop short-circuits at the top of each iteration: if any `PANE_DEAD` event is in the recent log, synthesise `done(exit_status="error", summary="pane died before task completion")` without calling the LLM, and return unconditionally (even if `terminate_on_done=False`).
+- ~~**Pane death**~~ — *addressed 2026-04-18:* Poller catches `TmuxError` on both startup (`pane_tty`) and the per-iteration `current_command` call, emits a one-shot `PANE_DEAD` event (HIGH tier, `payload={"pane": ...}`) and returns. Pipeline's scan loop suppresses `TmuxError` from `capture-pane` so the TaskGroup doesn't crash before PANE_DEAD propagates. `AgentState.push` sets a sticky `state.pane_dead` flag on PANE_DEAD (flag rather than log-scan so a post-death event burst cannot evict the signal out of the bounded event log). `reason_loop` checks the flag **after** (α) settling and **before** the LLM call, synthesises `done(exit_status="error", summary="pane died before task completion")`, and returns unconditionally (even if `terminate_on_done=False`). Post-settling placement avoids a wasted LLM round-trip on a dead pane + a send_text TmuxError that would crash the TaskGroup via agent.handle.
 - **Security** — LLM gets arbitrary shell access. Sandboxing (container / dedicated tmux server / user namespace) is the deployer's responsibility; document prominently.
 - **True replay** needs a structured session log (event log + LLM I/O + dispatcher actions), not just `pipe-pane` bytes.
 
@@ -400,4 +410,4 @@ Ready to set up for implementation. See §8 "recommended build order" as the exe
 - **2026-04-18** — Split `send_keys` tool into `send_text(text)` + `send_key(key)` (§6 tool translation, §8 known risk #2). Dispatcher validates `key` against a curated enum of 28 tmux key names. Old trailing-`\r`→Enter hack removed from `TmuxPaneExecutor`; submission is now explicit via `send_key('Enter')`.
 - **2026-04-18** — Fast password-echo priority path (§8 known risk #3). `Pattern` gains a `priority` field; `password` pattern marked priority. Sensor forwards the bit into PATTERN_MATCH payloads. `AgentState` gains a `priority: asyncio.Event` that's set whenever a HIGH-tier push carries `payload["priority"]=True`. `wait_for_settling` accepts an optional `priority` arg that races the wait and bypasses settling when the flag is set. Reasoner passes `state.priority` on every call.
 - **2026-04-18** — Malformed tool-call parser retry (§8 known risk #4). `Reasoner.max_parser_retries` (default 1) + helpers `_consume_stream` / `_is_malformed` / `_retry_messages` / `_finalize`. When the LLM emits unparseable tool-args JSON (observed on small local models via OpenAI-dialect providers), the reasoner re-asks once with an assistant+user turn describing the malformed call; exhausted retries degrade to `observe`. Cancellable path keeps the same watch-interrupt across retry attempts.
-- **2026-04-18** — Pane-death handling (§8 known risk #5). Poller catches `TmuxError` (both on startup and per-iteration) and emits a one-shot `PANE_DEAD` event before exiting. Pipeline's scan loop suppresses `TmuxError` from `capture-pane` to keep the TaskGroup alive until the reasoner terminates. Reason_loop short-circuits at the top of each iteration: any `PANE_DEAD` in the recent log synthesises `done(exit_status="error")` without an LLM call and exits unconditionally.
+- **2026-04-18** — Pane-death handling (§8 known risk #5). Poller catches `TmuxError` (both on startup and per-iteration) and emits a one-shot `PANE_DEAD` event before exiting. Pipeline's scan loop suppresses `TmuxError` from `capture-pane` to keep the TaskGroup alive until the reasoner terminates. `AgentState.pane_dead` is a sticky flag set on PANE_DEAD push (eviction-safe); `reason_loop` checks it after settling and before the LLM call, synthesising `done(exit_status="error")` and returning unconditionally.

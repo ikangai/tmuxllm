@@ -7,7 +7,6 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from .events import Kind
 from .gates import wait_for_settling
 from .llm import LLMStream, ToolCall
 from .state import AgentState
@@ -220,14 +219,24 @@ class Reasoner:
         Returns when a `done` decision is dispatched (if terminate_on_done).
         An `observe` decision does NOT terminate — it just continues watching.
         A cancelled cycle (None decision) restarts from the settling gate.
+
+        PANE_DEAD exit: if `state.pane_dead` is set (Sensor observed the pane
+        die; design §8 known risk #5), this method synthesises a terminal
+        `done(exit_status="error")` decision and returns unconditionally,
+        regardless of `terminate_on_done` — there is nothing left to drive.
         """
         while True:
-            # PANE_DEAD is a terminal state — the pane cannot be driven any
-            # further. Short-circuit with a synthetic `done` so we don't
-            # waste an LLM round-trip on a dead pane, and exit unconditionally
-            # (even if the caller passed terminate_on_done=False, since there
-            # is nothing left to observe). Design §8 known risk #5.
-            if any(ev.kind is Kind.PANE_DEAD for ev in self.state.recent_events()):
+            await wait_for_settling(
+                self.state.interrupt,
+                self.settling_window_s,
+                priority=self.state.priority,
+            )
+            # Check AFTER settling, BEFORE the LLM call. If the pane died
+            # during settling, this short-circuits the LLM round-trip (and
+            # its subsequent send_text → dead-pane TmuxError that would
+            # crash the TaskGroup via agent.handle). The sticky flag on
+            # AgentState is safe against log eviction.
+            if self.state.pane_dead:
                 decision = Decision(
                     tool_call=ToolCall(
                         name="done",
@@ -242,12 +251,6 @@ class Reasoner:
                 if inspect.isawaitable(result):
                     await result
                 return
-
-            await wait_for_settling(
-                self.state.interrupt,
-                self.settling_window_s,
-                priority=self.state.priority,
-            )
             decision = await self.reason_once_cancellable()
             if decision is None:
                 continue

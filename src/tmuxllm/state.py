@@ -90,6 +90,13 @@ class AgentState:
     # Password: matches). Lets the reasoner bypass its (α) settling gate for
     # time-sensitive prompts. Consumer (wait_for_settling) clears it on use.
     priority: asyncio.Event = field(default_factory=asyncio.Event)
+    # Sticky flag: once the Sensor emits PANE_DEAD, the reasoner must
+    # terminate regardless of what else lands in the log afterwards. Using a
+    # flag instead of scanning recent_events() for Kind.PANE_DEAD avoids the
+    # log-eviction race: a burst of >max_events HIGH events after PANE_DEAD
+    # would otherwise push it out of the window and leave the reasoner
+    # looping forever. Never cleared — the pane cannot come back to life.
+    pane_dead: bool = False
     bucket: ShishiOdoshiBucket = field(default_factory=ShishiOdoshiBucket)
 
     def push(self, ev: Event) -> None:
@@ -106,6 +113,8 @@ class AgentState:
             # Dispatcher). Tethering to the HIGH branch enforces the invariant.
             if ev.payload.get("priority"):
                 self.priority.set()
+            if ev.kind is Kind.PANE_DEAD:
+                self.pane_dead = True
             self._tip(now_mono)
             return
         weight = _WEIGHTS.get(ev.kind, 1.0)
