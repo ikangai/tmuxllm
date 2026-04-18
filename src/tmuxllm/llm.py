@@ -12,9 +12,11 @@ if TYPE_CHECKING:
 
 @dataclass
 class ToolCall:
-    """A tool invocation produced by the LLM. Canonical shape used across
-    the Reasoner, Dispatcher, and test doubles. Args are exposed as a
-    read-only view to prevent accidental mutation after construction.
+    """A tool invocation produced by the LLM.
+
+    Canonical shape used across the Reasoner, Dispatcher, and test doubles.
+    Args are exposed as a read-only view to prevent accidental mutation
+    after construction.
     """
 
     name: str

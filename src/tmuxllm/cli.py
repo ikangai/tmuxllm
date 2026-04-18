@@ -20,8 +20,9 @@ if TYPE_CHECKING:
 
 
 def _spawn_session(cwd: str) -> tuple[str, str]:
-    """Start a detached tmux server on a dedicated socket and return
-    (socket_name, pane_id). Isolated from the user's own tmux.
+    """Start a detached tmux server on a dedicated socket.
+
+    Returns (socket_name, pane_id). Isolated from the user's own tmux.
     """
     socket = f"tmuxllm-{uuid.uuid4().hex[:8]}"
     subprocess.run(
