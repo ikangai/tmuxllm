@@ -6,6 +6,7 @@ import inspect
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import ClassVar
 
 from .gates import wait_for_settling
 from .llm import LLMStream, ToolCall
@@ -37,11 +38,18 @@ class Reasoner:
     max_parser_retries: int = 1
     # Enable the Anthropic-style prompt-cache cut point (design §6). With
     # this on, the user message is split into a stable block (goal +
-    # rolling_summary, marked `cache_control: ephemeral`) and a churning
-    # block (recent_events + current_observation + action_history). The
-    # system prompt + stable block become the cacheable prefix; the
-    # churning block is re-processed every call. Off by default so
+    # rolling_summary, marked `cache_control: {"type": "ephemeral"}`) and
+    # a churning block (recent_events + current_observation + action_history).
+    # Anthropic's caching rules: placing `cache_control` on the last stable
+    # block implicitly includes TOOLS + SYSTEM + earlier content in the
+    # cached prefix. That cache hit only counts once the prefix crosses the
+    # model's minimum cache size (1024 tokens on Sonnet/Haiku, 2048 on
+    # Opus) — smaller prefixes are a silent no-op. Off by default so
     # non-Anthropic providers keep the simpler string-content shape.
+    # Only enable alongside `tool_dialect=anthropic`; OpenAI-dialect
+    # transport either strips `cache_control` (vanilla OpenAI) or routes
+    # non-deterministically through OpenRouter — the combination is
+    # unsupported (see README §Providers).
     prompt_caching: bool = False
 
     def __post_init__(self) -> None:
@@ -79,6 +87,11 @@ class Reasoner:
 
         The LLM needs to see both that it just malformed a call AND the raw
         bytes, otherwise it tends to re-emit the same garbage.
+
+        Content is plain strings even when `prompt_caching=True`: Anthropic
+        accepts string and list-of-blocks content on a per-message basis,
+        so mixing the two across messages is legal — and retries are rare
+        enough that adding another cache marker wouldn't pay back.
         """
         raw = tc.args.get("_raw", "")
         raw_preview = raw if isinstance(raw, str) else repr(raw)
@@ -123,7 +136,14 @@ class Reasoner:
     # rolling summary change slowly (goal never, rolling_summary only on
     # eviction/Haiku compression). Everything else — recent events, current
     # observation, action history — churns every call.
-    _CACHEABLE_KEYS: frozenset[str] = frozenset({"goal", "rolling_summary"})
+    #
+    # ClassVar so `@dataclass` treats this as a class-level constant rather
+    # than a per-instance field. Implicit correctness contract: the cached
+    # prefix also covers TOOL_SCHEMAS (a module-level constant) and
+    # system_prompt (passed once at construction). If either becomes
+    # per-cycle dynamic, the cache hit rate silently drops to zero — add a
+    # regression test before making that change.
+    _CACHEABLE_KEYS: ClassVar[frozenset[str]] = frozenset({"goal", "rolling_summary"})
 
     def _build_messages(self, obs: dict) -> list[dict]:
         """Turn a Rich-payload observation into the LiteLLM messages list.
@@ -135,10 +155,10 @@ class Reasoner:
 
         - `prompt_caching=True`: system + user with a *list* of content
           blocks. First block holds the stable portion (cacheable via
-          Anthropic `cache_control: ephemeral`); second holds the churning
-          portion. Each block is independently JSON-parseable so the LLM
-          can reconstruct the full observation regardless of which part
-          came from cache.
+          Anthropic `cache_control: {"type": "ephemeral"}`); second holds
+          the churning portion. Each block is self-describing JSON — the
+          cache affects billing and latency only; the LLM always receives
+          both blocks in the same request.
         """
         if not self.prompt_caching:
             return [

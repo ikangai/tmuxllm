@@ -70,6 +70,12 @@ OpenAI-compatible endpoint (OpenRouter, OpenAI, LM Studio, Ollama, …) needs
 shape and the model sees tools with no argument definitions. Anthropic direct
 uses `tool_dialect: anthropic` (the default).
 
+`prompt_caching: true` is supported only on Anthropic-dialect profiles. Under
+OpenAI-dialect transport LiteLLM strips the `cache_control` markers (or in the
+OpenRouter case, forwards them conditionally depending on the routed model) —
+combining `prompt_caching: true` with `tool_dialect: openai` is undefined
+behaviour and shouldn't be done.
+
 For local model profiles (LM Studio, Ollama), adjust the `model:` to match
 whatever you have loaded. Small local models may need the other budgets
 tightened — see the comments in the design doc §7.

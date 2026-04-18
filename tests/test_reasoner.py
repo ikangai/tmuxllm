@@ -852,6 +852,42 @@ async def test_reasoner_prompt_caching_retry_leaves_marker_on_initial_stable():
         assert "cache_control" not in msg
 
 
+async def test_reason_once_cancellable_with_prompt_caching_sends_split_content():
+    """The cancellable path routes through `_build_messages` too — the
+    cache-cut shape must show up there, not just in `reason_once`."""
+    captured: dict = {}
+
+    class CapturingLLM:
+        async def stream(self, *, messages, tools):
+            captured["messages"] = messages
+            yield {"type": "tool_use", "name": "observe", "input": {}}
+
+    async def payload() -> dict:
+        return {
+            "goal": "g",
+            "rolling_summary": "r",
+            "recent_events": [],
+            "current_observation": {},
+            "action_history": [],
+        }
+
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    state.interrupt.clear()
+    r = Reasoner(
+        llm=CapturingLLM(),
+        state=state,
+        build_payload=payload,
+        system_prompt="sys",
+        prompt_caching=True,
+    )
+    decision = await r.reason_once_cancellable()
+    assert decision is not None
+    user_msg = captured["messages"][1]
+    assert isinstance(user_msg["content"], list)
+    assert user_msg["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+
 async def test_reasoner_prompt_caching_keeps_json_parseable_per_block():
     """Each text block must be independently JSON-parseable so a cache read
     + churning-only re-parse is a valid LLM input. A client that happened to
