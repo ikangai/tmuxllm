@@ -11,7 +11,8 @@ from typing import Any, Protocol, runtime_checkable
 class ToolCall:
     """A tool invocation produced by the LLM. Canonical shape used across
     the Reasoner, Dispatcher, and test doubles. Args are exposed as a
-    read-only view to prevent accidental mutation after construction."""
+    read-only view to prevent accidental mutation after construction.
+    """
 
     name: str
     args: Mapping[str, Any]
@@ -26,7 +27,7 @@ class LLMStream(Protocol):
     """Duck-type contract: an object that streams dict chunks for a tool-use call."""
 
     def stream(
-        self, *, messages: list[dict], tools: list[dict]
+        self, *, messages: list[dict], tools: list[dict],
     ) -> AsyncIterator[dict[str, Any]]: ...
 
 
@@ -41,7 +42,7 @@ class LiteLLMClient:
     tool_dialect: str = "anthropic"
 
     async def stream(
-        self, *, messages: list[dict], tools: list[dict]
+        self, *, messages: list[dict], tools: list[dict],
     ) -> AsyncIterator[dict[str, Any]]:
         # Import inside the method so importing this module doesn't require litellm
         # to be configured (e.g., for tests that never actually call out).

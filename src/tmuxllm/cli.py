@@ -15,7 +15,8 @@ from .reasoner import Decision
 
 def _spawn_session(cwd: str) -> tuple[str, str]:
     """Start a detached tmux server on a dedicated socket and return
-    (socket_name, pane_id). Isolated from the user's own tmux."""
+    (socket_name, pane_id). Isolated from the user's own tmux.
+    """
     socket = f"tmuxllm-{uuid.uuid4().hex[:8]}"
     subprocess.run(
         [
@@ -26,7 +27,7 @@ def _spawn_session(cwd: str) -> tuple[str, str]:
         check=True,
     )
     pane = subprocess.check_output(
-        ["tmux", "-L", socket, "display-message", "-p", "-t", "t", "#{pane_id}"]
+        ["tmux", "-L", socket, "display-message", "-p", "-t", "t", "#{pane_id}"],
     ).decode().strip()
     return socket, pane
 
