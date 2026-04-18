@@ -59,11 +59,24 @@ class HookListener:
                 if os.path.exists(self.socket_path):  # noqa: ASYNC240
                     os.unlink(self.socket_path)
                 os.makedirs(Path(self.socket_path).parent, exist_ok=True)  # noqa: ASYNC240
-                # backlog=256 (default is 100): defensive headroom for hook bursts;
-                # tmux rarely fires >10 Hz but rapid startup can queue several at once.
-                self._server = await asyncio.start_unix_server(
-                    self._handle, path=self.socket_path, backlog=256
-                )
+                # Narrow the umask across the bind so the kernel creates the
+                # socket 0o600 atomically. Closes the bind→chmod microwindow
+                # where another local user could connect(2) under a permissive
+                # mode and forge hook events. The restore in `finally` keeps
+                # any concurrent filesystem work in this process on its
+                # original umask (listener startup happens once, before the
+                # reasoner does any filesystem work — narrow window).
+                prev_umask = os.umask(0o077)
+                try:
+                    # backlog=256 (default is 100): defensive headroom for hook bursts;
+                    # tmux rarely fires >10 Hz but rapid startup can queue several at once.
+                    self._server = await asyncio.start_unix_server(
+                        self._handle, path=self.socket_path, backlog=256
+                    )
+                finally:
+                    os.umask(prev_umask)
+                # Belt-and-braces: still chmod after bind in case an unusual
+                # platform ignores the umask for AF_UNIX sockets.
                 os.chmod(self.socket_path, 0o600)
             finally:
                 # Always unblock callers of ready.wait(); they can then

@@ -85,6 +85,22 @@ async def test_listener_ignores_malformed_lines(short_tmp):
     assert received[0] == (Kind.ACTIVITY, "%4")
 
 
+async def test_listener_socket_is_private_on_bind(short_tmp):
+    """The hook socket must be 0o600 before any other process could have
+    observed a wider mode. umask(0o077) around bind() closes the microwindow;
+    verify the final mode is 0o600. Design §8 security docs."""
+    import os
+
+    sock_path = short_tmp / "agent.sock"
+    listener = HookListener(str(sock_path), on_event=lambda _: None)
+    task = asyncio.create_task(listener.run())
+    await listener.ready.wait()
+    mode = os.stat(str(sock_path)).st_mode & 0o777
+    listener.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    assert mode == 0o600, f"socket mode must be 0o600, got {oct(mode)}"
+
+
 async def test_listener_stop_is_clean(short_tmp):
     """Starting then stopping immediately must not leave the task hanging."""
     sock_path = short_tmp / "agent.sock"

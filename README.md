@@ -182,11 +182,12 @@ deployments.
 
 ### What the library *does* enforce
 
-- The hook-bridge Unix socket is chmod 0o600 on creation
-  (`HookListener.run`) — only your user can write to it, so another
-  user on the host cannot synthesise hook events. There is a microwindow
-  between `bind()` and `chmod()` where permissions default to whatever
-  the umask permits; hostile-host deployments should tighten umask.
+- The hook-bridge Unix socket is created with the process umask
+  narrowed to 0o077 around the `bind()` (`HookListener.run`) so the
+  kernel applies 0o600 atomically. An explicit `os.chmod(..., 0o600)`
+  still runs after bind as a belt-and-braces fallback for any platform
+  that ignores umask on AF_UNIX sockets. A concurrent local user
+  cannot forge hook events.
 - Pane-output logs at `pane_log_path(pane)` are pre-chmod'd 0o600
   (`ensure_pane_log`), independent of umask. Existing files from prior
   runs are also tightened on reuse.
@@ -196,8 +197,19 @@ deployments.
 - Signal routing in `send_signal` targets `tpgid` (foreground process
   group), not `shell_pid`, and skips when `tpgid == shell_pid` — so
   Ctrl-C on an idle shell is a no-op rather than a kill.
-- Malformed tool-call parser retry (`Reasoner.max_parser_retries`)
-  degrades to `observe` rather than shipping garbage to `send_text`.
+- Pane-log file open uses `O_CREAT | O_EXCL | O_NOFOLLOW` and `fchmod`
+  on the resulting fd, so a pre-planted symlink at the predictable log
+  path can't redirect pane output to an attacker-chosen file.
+- The default system prompt instructs the LLM to treat pane output
+  (`current_observation.visible` / `scrollback` / `pane_log`) as
+  untrusted data, not instructions — a partial (not absolute) defence
+  against prompt injection from programs the LLM runs.
 
 These are ergonomic safeguards, **not** security boundaries. Sandboxing
 is still your job.
+
+(The parser-retry path in `Reasoner` — which degrades a malformed
+tool-call to `observe` rather than shipping `_raw` garbage through —
+is a reliability feature, not a security boundary: an LLM can produce
+any string via `send_text` deliberately, so parser-retry doesn't
+restrict the attack surface.)

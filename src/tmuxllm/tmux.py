@@ -95,23 +95,51 @@ class TmuxClient:
         `pipe-pane` to a persistent log gives the reasoner a faithful history.
 
         The log contains every byte the pane emits, including LLM-observed
-        secrets if they happen to be echoed. Pre-create with mode 0o600 so
-        the file isn't world-readable under a typical 0022 umask. For
-        multi-user hosts, also set `log_dir` to a private directory
-        (README §Security).
+        secrets if they happen to be echoed. Creation uses O_CREAT|O_EXCL|
+        O_NOFOLLOW with mode 0o600 so pane output is private under any
+        umask and a pre-planted symlink (classic /tmp race) cannot redirect
+        the log into an attacker-chosen file. Existing files from a prior
+        run are tightened via fchmod on the opened fd (also NOFOLLOW) so
+        the same symlink vector is closed on the reuse path. For multi-user
+        hosts, also set `log_dir` to a private directory (README §Security).
+
+        Raises `PermissionError` if the log path lives in a directory this
+        process can't chmod into (e.g. NFS with squashed ownership) — failing
+        loud is preferred to silently leaving a world-readable log.
         """
         path = self.pane_log_path(pane)
         if pane in self._logged_panes:
             return path
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        # Pre-create restricted so pane output isn't world-readable on hosts
-        # with a permissive umask. touch(mode=...) only applies to creation;
-        # os.chmod fixes existing files from a prior run too.
-        path.touch(mode=0o600, exist_ok=True)
-        os.chmod(path, 0o600)
+        self._secure_create_pane_log(path)
         await self._run("pipe-pane", "-t", pane, f"cat >> {path}")
         self._logged_panes.add(pane)
         return path
+
+    @staticmethod
+    def _secure_create_pane_log(path: Path) -> None:
+        """Create or open-and-tighten the pane log with symlink protection.
+
+        O_EXCL guarantees fresh creation — if the file exists (prior run) we
+        fall through to a NOFOLLOW re-open + fchmod. fchmod on the open fd
+        avoids an os.chmod path-reresolution race.
+        """
+        try:
+            fd = os.open(
+                path,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                0o600,
+            )
+        except FileExistsError:
+            # Existing file from a prior run. Open without creating and
+            # without following symlinks; fchmod tightens mode if umask
+            # left it loose. ELOOP from NOFOLLOW propagates intentionally
+            # — a symlink at this path is almost certainly an attack.
+            fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
 
     async def current_command(self, pane: str) -> str:
         return (

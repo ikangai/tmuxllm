@@ -76,17 +76,47 @@ async def test_pane_log_is_created_with_private_mode(tmux_server, pane_id, tmp_p
 
 async def test_pane_log_mode_is_reset_on_reuse(tmux_server, pane_id, tmp_path):
     """If a prior run left a world-readable pane log in place, ensure_pane_log
-    must tighten it (os.chmod on the already-existing file) — not just rely
+    must tighten it (via fchmod on an O_NOFOLLOW-opened fd) — not just rely
     on touch()'s initial-mode argument, which is no-op when the file exists."""
+    import os
+
     t = TmuxClient(socket=tmux_server, log_dir=tmp_path)
     # Pre-create with loose permissions to simulate a stale file.
     log_path = t.pane_log_path(pane_id)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.touch(mode=0o644)
-    import os as _os
-    _os.chmod(log_path, 0o644)
+    os.chmod(log_path, 0o644)
     assert log_path.stat().st_mode & 0o777 == 0o644
 
     await t.ensure_pane_log(pane_id)
     mode = log_path.stat().st_mode & 0o777
     assert mode == 0o600
+
+
+async def test_pane_log_refuses_symlink_at_path(tmux_server, pane_id, tmp_path):
+    """Classic /tmp-race vector: an attacker pre-plants a symlink at the
+    predictable pane_log_path so our chmod or tmux's pipe-pane redirects
+    to an attacker-chosen file. O_NOFOLLOW on open must reject this."""
+    import os
+
+    t = TmuxClient(socket=tmux_server, log_dir=tmp_path)
+    log_path = t.pane_log_path(pane_id)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Point the attack target at a neutral file we own.
+    target = tmp_path / "attacker_target.txt"
+    target.write_text("should not be touched")
+    target_mode_before = target.stat().st_mode & 0o777
+
+    # Plant a symlink where the pane log would be created.
+    os.symlink(target, log_path)
+    assert log_path.is_symlink()
+
+    # ensure_pane_log MUST refuse to follow the symlink.
+    with pytest.raises(OSError):  # ELOOP from O_NOFOLLOW
+        await t.ensure_pane_log(pane_id)
+
+    # The target file's mode must be unchanged (no lateral chmod through
+    # the symlink).
+    assert target.stat().st_mode & 0o777 == target_mode_before
+    assert target.read_text() == "should not be touched"
