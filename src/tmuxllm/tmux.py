@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -92,11 +93,22 @@ class TmuxClient:
         Alt-screen TUIs (less, vim, htop) overwrite the visible screen and their
         content is not in tmux scrollback after exit. Routing every byte through
         `pipe-pane` to a persistent log gives the reasoner a faithful history.
+
+        The log contains every byte the pane emits, including LLM-observed
+        secrets if they happen to be echoed. Pre-create with mode 0o600 so
+        the file isn't world-readable under a typical 0022 umask. For
+        multi-user hosts, also set `log_dir` to a private directory
+        (README §Security).
         """
         path = self.pane_log_path(pane)
         if pane in self._logged_panes:
             return path
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        # Pre-create restricted so pane output isn't world-readable on hosts
+        # with a permissive umask. touch(mode=...) only applies to creation;
+        # os.chmod fixes existing files from a prior run too.
+        path.touch(mode=0o600, exist_ok=True)
+        os.chmod(path, 0o600)
         await self._run("pipe-pane", "-t", pane, f"cat >> {path}")
         self._logged_panes.add(pane)
         return path

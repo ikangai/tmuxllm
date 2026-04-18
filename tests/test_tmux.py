@@ -60,3 +60,33 @@ async def test_run_raises_tmux_error_on_timeout(tmux_server, pane_id):
     with pytest.raises(TmuxError) as ei:
         await t._run("display-message", "-p", "-t", pane_id, "x", timeout=0.000001)
     assert ei.value.timeout_s == 0.000001
+
+
+async def test_pane_log_is_created_with_private_mode(tmux_server, pane_id, tmp_path):
+    """Pane logs contain every byte the pane emits — including any secrets
+    that happen to echo — so the file must not be world-readable under a
+    permissive umask. Guards README §Security claim."""
+    t = TmuxClient(socket=tmux_server, log_dir=tmp_path)
+    await t.ensure_pane_log(pane_id)
+    log_path = t.pane_log_path(pane_id)
+    assert log_path.exists()
+    mode = log_path.stat().st_mode & 0o777
+    assert mode == 0o600, f"pane log mode must be 0o600, got {oct(mode)}"
+
+
+async def test_pane_log_mode_is_reset_on_reuse(tmux_server, pane_id, tmp_path):
+    """If a prior run left a world-readable pane log in place, ensure_pane_log
+    must tighten it (os.chmod on the already-existing file) — not just rely
+    on touch()'s initial-mode argument, which is no-op when the file exists."""
+    t = TmuxClient(socket=tmux_server, log_dir=tmp_path)
+    # Pre-create with loose permissions to simulate a stale file.
+    log_path = t.pane_log_path(pane_id)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.touch(mode=0o644)
+    import os as _os
+    _os.chmod(log_path, 0o644)
+    assert log_path.stat().st_mode & 0o777 == 0o644
+
+    await t.ensure_pane_log(pane_id)
+    mode = log_path.stat().st_mode & 0o777
+    assert mode == 0o600
