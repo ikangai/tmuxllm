@@ -44,7 +44,7 @@ def _to_openai_tools(tools: list[dict]) -> list[dict]:
 
 
 def _update_tool_state(
-    delta: Any, tool_name: str | None, tool_args_buf: str,
+    delta: object, tool_name: str | None, tool_args_buf: str,
 ) -> tuple[str | None, str]:
     """Absorb a delta's tool_calls into accumulators and return the updated pair."""
     for tc in getattr(delta, "tool_calls", None) or []:
