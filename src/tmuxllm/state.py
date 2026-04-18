@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from .events import Event, Kind, Tier
@@ -98,6 +99,11 @@ class AgentState:
     # looping forever. Never cleared — the pane cannot come back to life.
     pane_dead: bool = False
     bucket: ShishiOdoshiBucket = field(default_factory=ShishiOdoshiBucket)
+    # Optional observer invoked for every non-NOISE event after it lands in
+    # the log. Used by the replay session logger (design §8 known risk #7).
+    # Errors from the callback are swallowed — telemetry must never crash
+    # the primary observation loop.
+    on_push: Callable[[Event], None] | None = None
 
     def push(self, ev: Event) -> None:
         if ev.tier is Tier.NOISE:
@@ -106,6 +112,9 @@ class AgentState:
         if len(self._log) >= self.max_events:
             self._log.popleft()
         self._log.append((now_mono, ev))
+        if self.on_push is not None:
+            with contextlib.suppress(Exception):
+                self.on_push(ev)
         if ev.tier is Tier.HIGH:
             # Priority signal rides HIGH only — it bypasses settling, which is
             # meaningless without an epoch bump (the reasoner would fetch a

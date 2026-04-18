@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from .compactor import BackgroundCompactor
 from .dispatcher import Dispatcher, DispatchResult, TmuxPaneExecutor
@@ -13,6 +15,7 @@ from .payload import ActionRecord, build_rich_payload
 from .pipeline import PipelineRunner
 from .providers import load_profile, resolve_profile
 from .reasoner import Decision, Reasoner
+from .replay import SessionLogger
 from .state import AgentState
 from .tmux import TmuxClient
 
@@ -33,6 +36,18 @@ _DEFAULT_SYSTEM_PROMPT = (
 )
 
 
+def _default_session_log_path() -> Path:
+    """Auto-generate a per-run session log path under the user's cache dir.
+
+    Path is stable per-run and unique-enough (pid + monotonic-derived token)
+    to avoid collisions when multiple agents run in parallel. Replay logs
+    accumulate here; housekeeping is the deployer's job (§8 security).
+    """
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    token = f"{os.getpid()}-{int(time.monotonic() * 1000) & 0xFFFF:04x}"
+    return Path.home() / ".cache" / "tmuxllm" / f"session-{stamp}-{token}.jsonl"
+
+
 @dataclass
 class AgentConfig:
     pane: str
@@ -42,6 +57,11 @@ class AgentConfig:
     system_prompt: str = _DEFAULT_SYSTEM_PROMPT
     tmux_socket: str | None = None  # None → default tmux socket
     on_decision: Callable[[Decision], None] | None = None
+    # Structured session log (events + decisions + dispatch results) for
+    # post-hoc analysis. Default: auto-generate under ~/.cache/tmuxllm/.
+    # Set to Path("/dev/null") or a sentinel to disable, or provide your own
+    # path to pin it. Design §8 known risk #7.
+    session_log_path: Path | None = None
 
 
 async def run_agent(cfg: AgentConfig) -> str:
@@ -54,7 +74,19 @@ async def run_agent(cfg: AgentConfig) -> str:
     profile = load_profile(resolve_profile(cfg.profile_path))
     t = TmuxClient(socket=cfg.tmux_socket)
     shell_pid = await t.pane_pid(cfg.pane)
-    state = AgentState(max_events=profile.layer2_max_events)
+
+    # Resolve the session-log path. `None` → auto-generate a per-run path.
+    # Path(os.devnull) → disable entirely (the CLI `--no-session-log` uses
+    # this sentinel; we translate here rather than opening /dev/null and
+    # tripping fchmod on a non-regular file).
+    if cfg.session_log_path is None:
+        resolved_log_path: Path | None = _default_session_log_path()
+    elif cfg.session_log_path == Path(os.devnull):
+        resolved_log_path = None
+    else:
+        resolved_log_path = cfg.session_log_path
+    session_logger = SessionLogger(path=resolved_log_path)
+    state = AgentState(max_events=profile.layer2_max_events, on_push=session_logger.log_event)
 
     await install_pane_hooks(t, cfg.pane, socket_path=cfg.socket_path)
     pipeline = PipelineRunner(tmux=t, pane=cfg.pane, state=state, socket_path=cfg.socket_path)
@@ -97,6 +129,7 @@ async def run_agent(cfg: AgentConfig) -> str:
     async def handle(decision) -> None:
         if cfg.on_decision is not None:
             cfg.on_decision(decision)
+        session_logger.log_decision(decision)
         loop = asyncio.get_running_loop()
         action_history.append(
             ActionRecord(
@@ -107,6 +140,7 @@ async def run_agent(cfg: AgentConfig) -> str:
             )
         )
         dr = await dispatcher.submit(decision)
+        session_logger.log_dispatch(decision, result=dr.value)
         if dr is DispatchResult.DONE:
             result["summary"] = decision.tool_call.args.get("summary", "")
             result["status"] = decision.tool_call.args.get("exit_status", "error")
@@ -120,5 +154,6 @@ async def run_agent(cfg: AgentConfig) -> str:
         finally:
             pipeline.stop()
             compactor.stop()
+            session_logger.close()
 
     return f"{result['status']}: {result['summary']}"

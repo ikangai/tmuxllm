@@ -40,6 +40,10 @@ Power-user flags:
 - `--profile <short-name|path.yaml>` — pick a bundled profile (see below) or
   pass a YAML path. Also honours `$TMUXLLM_PROFILE`.
 - `--keep` — leave the spawned session alive after exit for inspection.
+- `--session-log PATH` — pin the JSONL replay log (events + decisions +
+  dispatch results) to PATH. Default: auto-generated under
+  `~/.cache/tmuxllm/session-<ts>-<token>.jsonl`.
+- `--no-session-log` — disable the replay log entirely.
 
 For local development, `pip install -e '.[dev]'` inside a venv works too.
 

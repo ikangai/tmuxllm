@@ -1,0 +1,114 @@
+"""Structured session log for post-hoc analysis and replay.
+
+Addresses design §8 known risk #7: pipe-pane captures what the pane did,
+not what the agent *decided*. This module writes a JSONL companion log
+capturing the three causal streams the pane log doesn't see:
+
+  - events   — what the Sensor + Classifier saw (via AgentState.on_push)
+  - decisions — what the Reasoner chose (tool_call + reasoning_epoch)
+  - dispatch — what actually executed against the pane (and the result)
+
+Each line is a self-contained record with a wall-clock timestamp, a type
+tag, and a `data` object. The log is private (0o600) because events and
+tool_call args can contain pane output (and therefore any secrets the
+pane echoed). Writes are line-flushed so a crash doesn't lose the trail.
+
+Not a replay harness — reconstituting the agent loop from this log is
+Phase-3+ work. What you get now is a structured audit/debug trail.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import time
+from dataclasses import asdict, is_dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from io import TextIOWrapper
+
+    from .events import Event
+    from .reasoner import Decision
+
+
+def _event_to_dict(ev: Event) -> dict[str, Any]:
+    """Serialise an Event with enum values as strings (JSON-safe)."""
+    return {
+        "ts": ev.ts,
+        "tier": ev.tier.value,
+        "kind": ev.kind.value,
+        "payload": dict(ev.payload),
+    }
+
+
+def _decision_to_dict(d: Decision) -> dict[str, Any]:
+    tc = d.tool_call
+    return {
+        "tool_call": {"name": tc.name, "args": dict(tc.args)},
+        "reasoning_epoch": d.reasoning_epoch,
+    }
+
+
+def _safe_json_default(obj: Any) -> Any:
+    """Fallback encoder so an unexpected type in a payload doesn't kill the log."""
+    if is_dataclass(obj):
+        return asdict(obj)
+    return repr(obj)
+
+
+class SessionLogger:
+    """Append-only JSONL session log.
+
+    `path=None` yields a disabled logger — all methods no-op. Useful for
+    tests or opt-out deployments. File creation uses `O_CREAT | O_NOFOLLOW`
+    + `fchmod(0o600)` to mirror the pane-log hardening.
+    """
+
+    def __init__(self, path: Path | None) -> None:
+        self.path: Path | None = path
+        self._file: TextIOWrapper | None = None
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Same hardening pattern as TmuxClient.ensure_pane_log — avoid
+        # symlink redirect, ensure 0o600 on both create and reuse.
+        try:
+            fd = os.open(
+                path,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW,
+                0o600,
+            )
+        except FileExistsError:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+        os.fchmod(fd, 0o600)
+        self._file = os.fdopen(fd, "a", encoding="utf-8")
+
+    def _write(self, record_type: str, data: dict[str, Any]) -> None:
+        """Serialise one envelope line. Swallow I/O errors — replay logs are
+        telemetry; never crash the agent loop because the disk filled up."""
+        if self._file is None:
+            return
+        record = {"ts": time.time(), "type": record_type, "data": data}
+        with contextlib.suppress(Exception):
+            self._file.write(json.dumps(record, default=_safe_json_default) + "\n")
+            self._file.flush()
+
+    def log_event(self, ev: Event) -> None:
+        self._write("event", _event_to_dict(ev))
+
+    def log_decision(self, d: Decision) -> None:
+        self._write("decision", _decision_to_dict(d))
+
+    def log_dispatch(self, d: Decision, *, result: str) -> None:
+        payload = _decision_to_dict(d)
+        payload["result"] = result
+        self._write("dispatch", payload)
+
+    def close(self) -> None:
+        if self._file is None:
+            return
+        with contextlib.suppress(Exception):
+            self._file.close()
+        self._file = None

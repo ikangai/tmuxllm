@@ -105,6 +105,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Don't tear down the auto-spawned tmux session on exit.",
     )
+    p.add_argument(
+        "--session-log",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Path to the JSONL session replay log (events + decisions + "
+            "dispatch results). Default: an auto-generated path under "
+            "~/.cache/tmuxllm/. See README §Security — the log contains "
+            "pane output and tool args."
+        ),
+    )
+    p.add_argument(
+        "--no-session-log",
+        action="store_true",
+        help="Disable the replay session log entirely (no file written).",
+    )
     args = p.parse_args(argv)
 
     owns_session = False
@@ -144,6 +160,14 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 2
 
+    # Replay log resolution: --no-session-log wins (explicit disable);
+    # --session-log PATH pins; otherwise let AgentConfig auto-generate.
+    cfg_kwargs: dict = {}
+    if args.no_session_log:
+        cfg_kwargs["session_log_path"] = Path(os.devnull)
+    elif args.session_log is not None:
+        cfg_kwargs["session_log_path"] = Path(args.session_log)
+
     cfg = AgentConfig(
         pane=pane,
         socket_path=str(agent_sock),
@@ -151,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
         profile_path=profile_path,
         tmux_socket=tmux_socket,
         on_decision=on_decision,
+        **cfg_kwargs,
     )
     try:
         return _run_agent_exit_code(cfg)

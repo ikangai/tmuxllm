@@ -50,3 +50,15 @@ def test_agent_module_importable():
     )
     assert cfg.pane == "%0"
     assert callable(run_agent)
+
+
+def test_cli_help_documents_session_log_flags():
+    """Replay log flags must show up in --help so users can discover them."""
+    r = subprocess.run(
+        [sys.executable, "-m", "tmuxllm.cli", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0
+    assert "--session-log" in r.stdout
+    assert "--no-session-log" in r.stdout
