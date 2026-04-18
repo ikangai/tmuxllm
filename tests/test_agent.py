@@ -23,3 +23,12 @@ def test_default_system_prompt_describes_tool_usage():
     functional tool instructions."""
     for tool in ("send_text", "send_key", "send_signal", "wait", "observe", "done"):
         assert tool in _DEFAULT_SYSTEM_PROMPT, f"system prompt missing {tool}"
+
+
+def test_default_system_prompt_explains_compressed_scrollback_marker():
+    """Diff-compression replaces `scrollback` with a `<COMPRESSED: ...>`
+    string when its bytes duplicate the pane_log tail. The LLM must be
+    told that convention explicitly — otherwise a marker sighting looks
+    like an error or adversarial injection."""
+    assert "<COMPRESSED:" in _DEFAULT_SYSTEM_PROMPT
+    assert "pane_log" in _DEFAULT_SYSTEM_PROMPT

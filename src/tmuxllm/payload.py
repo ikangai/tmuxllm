@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,38 +18,69 @@ DEFAULT_MAX_SCROLLBACK_CHARS = 65_536
 DEFAULT_MAX_PANE_LOG_CHARS = 65_536
 
 # Overlap-compression threshold: scrollback must be at least this many
-# characters before we swap it for a reference marker. Below this, the
-# marker costs about as many tokens as the content itself and the noise
-# isn't worth it. 256 bytes ≈ 4 lines of shell output — well under the
-# point where real savings kick in on a long session.
+# characters before we swap it for a reference marker. The marker shape
+# lands at ~110 chars; 256 gives a ~2.3× savings with a comfort margin
+# for the exact overlap length's digit-count. Below this, the marker
+# is about as many tokens as the content it replaces and the payload
+# just gets noisier without net benefit.
 MIN_COMPRESSIBLE_OVERLAP_CHARS = 256
+
+# CSI + 7-bit-C1 ANSI escape sequences. Covers the bulk of what `pipe-pane`
+# captures from tmux (color/style attributes, cursor moves, prompt-redraw
+# sequences). Enough to make a stripped pane_log match the plain text from
+# `capture-pane` — doesn't need to be a full terminal emulator.
+_ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+
+def _strip_pane_log_for_compare(raw: str) -> str:
+    """Normalise a raw pane_log slice so it can be compared byte-wise with
+    `capture-pane` output. Strips ANSI CSI + Fe escapes and `\\r` characters
+    (terminals use CR for in-place line overwrites; `capture-pane` reports
+    the post-overwrite rendered lines, so CR has no place in the comparison).
+    Kept as a pure string transform — no terminal emulation."""
+    return _ANSI_ESCAPE_RE.sub("", raw).replace("\r", "")
 
 
 def compress_scrollback_against_pane_log(scrollback: str, pane_log: str) -> str:
     """Return a compact replacement for `scrollback` when it's a byte-suffix
-    of `pane_log` (design: diff-compressed snapshots for large payloads).
+    of the *normalised* `pane_log` tail (design: diff-compressed snapshots
+    for large payloads).
 
-    Rationale: tmux's `capture-pane -S -N` (scrollback) and the persistent
-    `pipe-pane` log (pane_log) both carry plain-text pane output. On a
-    long-running session they overlap substantially — shipping both verbatim
-    in every LLM call wastes up to 64 KB of duplicate tokens. When the overlap
-    is a literal suffix, we can replace scrollback with a terse pointer;
-    the LLM still sees the bytes via the `pane_log` field.
+    Rationale: tmux's `capture-pane -S -N` (scrollback) is rendered plain
+    text. The persistent `pipe-pane` log (pane_log) is the raw byte stream
+    including ANSI escapes and `\\r` characters. They carry the same
+    content but not at a byte-identical level — so before suffix-checking
+    we strip ANSI + CR from a copy of pane_log. On a long-running session
+    the overlap is substantial; shipping both fields verbatim wastes up to
+    64 KB of duplicate tokens per LLM call.
 
-    The check is intentionally conservative (exact suffix match, not a
-    generalised substring search): false positives would silently lose
-    pane history that the LLM may need. When in doubt, return the input
-    unchanged — the uncompressed path is always correct.
+    When compression fires, scrollback is replaced with a marker; the raw
+    pane_log field stays unchanged in the payload (TUI-recovery relies on
+    the raw bytes). The marker shape (`<COMPRESSED: ...>`) is unambiguous
+    and referenced by the default system prompt.
+
+    The check is intentionally conservative (exact suffix match on the
+    normalised pane_log, not a generalised substring / LCS search): false
+    positives would silently lose pane history the LLM may need. When in
+    doubt, return scrollback unchanged — uncompressed is always correct.
     """
     if not scrollback or not pane_log:
         return scrollback
-    if len(scrollback) > len(pane_log):
-        return scrollback  # scrollback reaches further back than pane_log
     if len(scrollback) < MIN_COMPRESSIBLE_OVERLAP_CHARS:
         return scrollback  # overlap too small to bother marking
-    if not pane_log.endswith(scrollback):
-        return scrollback  # not a byte-identical suffix — keep full content
-    return f"(last {len(scrollback)} chars identical to pane_log tail; see pane_log)"
+    # Normalise only the tail we care about — no point ANSI-stripping
+    # the whole 64 KB when we only need the last `len(scrollback)` chars
+    # of the comparison domain. We strip a generously sized tail so control
+    # sequences crossing the boundary don't split mid-escape.
+    stripped_tail = _strip_pane_log_for_compare(pane_log[-(len(scrollback) * 2 + 64):])
+    if len(scrollback) > len(stripped_tail):
+        return scrollback  # scrollback reaches further back than pane_log
+    if not stripped_tail.endswith(scrollback):
+        return scrollback
+    return (
+        f"<COMPRESSED: last {len(scrollback)} chars identical to the ANSI-"
+        f"stripped tail of current_observation.pane_log>"
+    )
 
 
 class PayloadValidationError(ValueError):
