@@ -55,6 +55,24 @@ def _leaf_exceptions(eg: BaseExceptionGroup) -> list[BaseException]:
     return out
 
 
+def _run_agent_exit_code(cfg: AgentConfig) -> int:
+    """Run the agent loop and translate termination into a process exit code."""
+    try:
+        result = asyncio.run(run_agent(cfg))
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+    except BaseExceptionGroup as eg:
+        # asyncio.TaskGroup wraps real errors. Surface the leaf message(s)
+        # cleanly rather than dumping a multi-frame traceback at the user.
+        for leaf in _leaf_exceptions(eg):
+            print(f"tmuxllm: {type(leaf).__name__}: {leaf}", file=sys.stderr)
+        return 1
+    else:
+        print(result)
+        return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse argv, spawn or attach to a tmux pane, and run the agent loop."""
     p = argparse.ArgumentParser(
@@ -135,18 +153,7 @@ def main(argv: list[str] | None = None) -> int:
         on_decision=on_decision,
     )
     try:
-        result = asyncio.run(run_agent(cfg))
-        print(result)
-        return 0
-    except KeyboardInterrupt:
-        print("interrupted", file=sys.stderr)
-        return 130
-    except BaseExceptionGroup as eg:
-        # asyncio.TaskGroup wraps real errors. Surface the leaf message(s)
-        # cleanly rather than dumping a multi-frame traceback at the user.
-        for leaf in _leaf_exceptions(eg):
-            print(f"tmuxllm: {type(leaf).__name__}: {leaf}", file=sys.stderr)
-        return 1
+        return _run_agent_exit_code(cfg)
     finally:
         if owns_session and not args.keep:
             subprocess.run(
