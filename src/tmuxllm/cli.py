@@ -1,4 +1,5 @@
 """Console entry point: `tmuxllm <goal>` drives a tmux pane with an LLM agent loop."""
+# ruff: noqa: T201  # print is the CLI's stderr UX — not a diagnostic to suppress
 from __future__ import annotations
 
 import argparse
