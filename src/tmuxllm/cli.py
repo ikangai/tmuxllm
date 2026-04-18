@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
@@ -153,10 +154,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             # tmux on macOS doesn't always unlink the socket file on kill-server.
             sock_path = Path(f"/tmp/tmux-{os.getuid()}/{tmux_socket}")
-            try:
+            with contextlib.suppress(FileNotFoundError):
                 sock_path.unlink()
-            except FileNotFoundError:
-                pass
 
 
 if __name__ == "__main__":
