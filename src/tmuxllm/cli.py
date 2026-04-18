@@ -1,3 +1,4 @@
+"""Console entry point: `tmuxllm <goal>` drives a tmux pane with an LLM agent loop."""
 from __future__ import annotations
 
 import argparse

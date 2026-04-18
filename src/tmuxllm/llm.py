@@ -1,3 +1,4 @@
+"""LiteLLM streaming client and canonical ToolCall shape used across Reasoner/Dispatcher."""
 from __future__ import annotations
 
 import json
