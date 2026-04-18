@@ -86,6 +86,10 @@ class AgentState:
     _log: deque[tuple[float, Event]] = field(default_factory=deque)
     epoch: int = 0
     interrupt: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set by events that carry `payload["priority"]=True` (currently: sudo
+    # Password: matches). Lets the reasoner bypass its (α) settling gate for
+    # time-sensitive prompts. Consumer (wait_for_settling) clears it on use.
+    priority: asyncio.Event = field(default_factory=asyncio.Event)
     bucket: ShishiOdoshiBucket = field(default_factory=ShishiOdoshiBucket)
 
     def push(self, ev: Event) -> None:
@@ -95,6 +99,8 @@ class AgentState:
         if len(self._log) >= self.max_events:
             self._log.popleft()
         self._log.append((now_mono, ev))
+        if ev.payload.get("priority"):
+            self.priority.set()
         if ev.tier is Tier.HIGH:
             self._tip(now_mono)
             return

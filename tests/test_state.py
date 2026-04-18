@@ -43,6 +43,38 @@ async def test_high_tier_sets_interrupt_flag():
     assert s.interrupt.is_set()
 
 
+async def test_priority_flag_initially_cleared():
+    s = AgentState()
+    assert not s.priority.is_set()
+
+
+async def test_priority_event_sets_priority_flag():
+    """Events marked `payload["priority"]=True` (e.g. sudo Password: match) must
+    set the priority flag so the reasoner can bypass its settling window."""
+    s = AgentState()
+    ev = Event(ts=0, tier=Tier.HIGH, kind=Kind.PATTERN_MATCH, payload={"priority": True})
+    s.push(ev)
+    assert s.priority.is_set()
+
+
+async def test_non_priority_event_does_not_set_priority_flag():
+    s = AgentState()
+    s.push(mk(Kind.PROMPT_READY, Tier.HIGH))
+    assert not s.priority.is_set()
+
+
+async def test_noise_priority_event_is_still_dropped():
+    """A NOISE event with priority=True must still be dropped — priority doesn't
+    override noise filtering. (Defence against a misconfigured pattern.)"""
+    s = AgentState()
+    ev = Event(
+        ts=0, tier=Tier.NOISE, kind=Kind.PATTERN_MATCH, payload={"priority": True}
+    )
+    s.push(ev)
+    assert not s.priority.is_set()
+    assert len(s.recent_events()) == 0
+
+
 async def test_clear_interrupt_does_not_roll_back_epoch():
     s = AgentState()
     s.push(mk(Kind.PROMPT_READY, Tier.HIGH))

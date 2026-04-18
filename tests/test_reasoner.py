@@ -331,6 +331,73 @@ async def test_reason_once_cancellable_returns_none_on_interrupt():
     assert llm.was_cancelled
 
 
+async def test_reason_loop_priority_bypasses_settling_window():
+    """A priority-marked HIGH event (sudo Password:) must reach the LLM before
+    the full settling window elapses — `sudo`'s echo window is only a few
+    seconds and normal settling + reasoning can miss it."""
+    llm = FakeLLM(
+        responses=[FakeToolCall(name="done", args={"summary": "ok", "exit_status": "success"})]
+    )
+    state = AgentState()
+    # Push a priority-marked HIGH event (what the sensor emits on Password: match).
+    state.push(
+        Event(
+            ts=0,
+            tier=Tier.HIGH,
+            kind=Kind.PATTERN_MATCH,
+            payload={"name": "password", "priority": True},
+        )
+    )
+
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        # Long settling window — if the bypass works, total time should be
+        # dominated by FakeLLM's ~instant stream, not this window.
+        settling_window_s=1.0,
+    )
+
+    start = asyncio.get_running_loop().time()
+    await asyncio.wait_for(
+        r.reason_loop(on_decision=lambda _d: None, terminate_on_done=True),
+        timeout=2.0,
+    )
+    elapsed = asyncio.get_running_loop().time() - start
+    # Without bypass, first settling alone is 1.0s. Bypass brings it under 0.3s.
+    assert elapsed < 0.5, (
+        f"priority bypass failed: reason_loop took {elapsed:.3f}s "
+        f"with settling_window_s=1.0s (should have bypassed)"
+    )
+
+
+async def test_reason_loop_no_priority_waits_full_settling():
+    """Control: non-priority HIGH event must still incur a settling window."""
+    llm = FakeLLM(
+        responses=[FakeToolCall(name="done", args={"summary": "ok", "exit_status": "success"})]
+    )
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.15,
+    )
+
+    start = asyncio.get_running_loop().time()
+    await asyncio.wait_for(
+        r.reason_loop(on_decision=lambda _d: None, terminate_on_done=True),
+        timeout=1.0,
+    )
+    elapsed = asyncio.get_running_loop().time() - start
+    # At least one full settling window must elapse.
+    assert elapsed >= 0.15
+
+
 async def test_reason_once_cancellable_prefers_consume_when_both_done(monkeypatch):
     """If both consume and watch appear in asyncio.wait's done set (scheduler
     race), consume's Decision must win over returning None."""

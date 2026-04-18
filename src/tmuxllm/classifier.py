@@ -30,6 +30,10 @@ def classify_tier(kind: Kind, payload: dict) -> Tier:
 class Pattern:
     name: str
     regex: re.Pattern
+    # Priority patterns bypass the reasoner's (α) settling gate. Reserved for
+    # time-sensitive matches like `sudo`'s Password: echo window (design §8).
+    # Default False so adding a pattern is safe by default.
+    priority: bool = False
 
 
 @dataclass(frozen=True)
@@ -37,10 +41,15 @@ class PatternHit:
     name: str
     count: int
     sample: str
+    priority: bool = False
 
 
 DEFAULT_PATTERNS: tuple[Pattern, ...] = (
-    Pattern("password", re.compile(r"[Pp]assword:\s*$|[Pp]assword\s+for\s", re.MULTILINE)),
+    Pattern(
+        "password",
+        re.compile(r"[Pp]assword:\s*$|[Pp]assword\s+for\s", re.MULTILINE),
+        priority=True,
+    ),
     Pattern("yn_prompt", re.compile(r"\[y/N\]|\[Y/n\]|\(y/n\)", re.IGNORECASE)),
     Pattern("gdb", re.compile(r"^\(gdb\)\s*$", re.MULTILINE)),
     Pattern("python_repl", re.compile(r"^>>>\s*$", re.MULTILINE)),
@@ -66,5 +75,7 @@ class PatternMatcher:
             if line_end == -1:
                 line_end = len(text)
             sample = text[line_start:line_end][:120]
-            hits.append(PatternHit(name=p.name, count=len(matches), sample=sample))
+            hits.append(
+                PatternHit(name=p.name, count=len(matches), sample=sample, priority=p.priority)
+            )
         return hits

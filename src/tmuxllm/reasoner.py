@@ -134,7 +134,11 @@ class Reasoner:
         A cancelled cycle (None decision) restarts from the settling gate.
         """
         while True:
-            await wait_for_settling(self.state.interrupt, self.settling_window_s)
+            await wait_for_settling(
+                self.state.interrupt,
+                self.settling_window_s,
+                priority=self.state.priority,
+            )
             decision = await self.reason_once_cancellable()
             if decision is None:
                 continue

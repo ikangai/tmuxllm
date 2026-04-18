@@ -188,6 +188,13 @@ class RegexScanner:
                     ts=ts,
                     tier=Tier.HIGH,
                     kind=Kind.PATTERN_MATCH,
-                    payload={"name": h.name, "count": h.count, "sample": h.sample},
+                    payload={
+                        "name": h.name,
+                        "count": h.count,
+                        "sample": h.sample,
+                        # Carry the pattern's priority bit so AgentState.push
+                        # can set the priority flag for settling-gate bypass.
+                        "priority": h.priority,
+                    },
                 )
             )

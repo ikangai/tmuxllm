@@ -70,3 +70,71 @@ async def test_settling_rejects_negative_window():
     interrupt = asyncio.Event()
     with pytest.raises(ValueError, match="window_s"):
         await wait_for_settling(interrupt, window_s=-0.1)
+
+
+# --- Priority bypass (§8 fast-password-echo) ---
+
+
+async def test_settling_priority_set_at_entry_returns_immediately():
+    """`sudo` Password: echoes for only a few seconds. When a priority event is
+    pending before the gate is entered, skip settling entirely."""
+    interrupt = asyncio.Event()
+    priority = asyncio.Event()
+    priority.set()
+    start = asyncio.get_running_loop().time()
+    await wait_for_settling(interrupt, window_s=1.0, priority=priority)
+    elapsed = asyncio.get_running_loop().time() - start
+    # No settling window burned — should return in microseconds.
+    assert elapsed < 0.05, f"priority entry bypass should be instantaneous, got {elapsed}s"
+
+
+async def test_settling_priority_fires_mid_wait_returns_immediately():
+    """Priority can also arrive during the settling wait (LLM was mid-reason
+    when the pattern matched). The gate must break out as soon as it fires."""
+    interrupt = asyncio.Event()
+    priority = asyncio.Event()
+
+    async def bump_priority():
+        await asyncio.sleep(0.03)
+        priority.set()
+
+    start = asyncio.get_running_loop().time()
+    bump_task = asyncio.create_task(bump_priority())
+    await wait_for_settling(interrupt, window_s=1.0, priority=priority)
+    await bump_task
+    elapsed = asyncio.get_running_loop().time() - start
+    # Should return shortly after priority fires, not wait the full 1.0s window.
+    assert elapsed < 0.2, f"priority mid-wait bypass took too long: {elapsed}s"
+
+
+async def test_settling_priority_clears_both_flags_on_bypass():
+    """After a priority-path return, both flags must be cleared so the next
+    cycle can detect fresh events without false positives."""
+    interrupt = asyncio.Event()
+    priority = asyncio.Event()
+    priority.set()
+    interrupt.set()
+    await wait_for_settling(interrupt, window_s=0.1, priority=priority)
+    assert not interrupt.is_set()
+    assert not priority.is_set()
+
+
+async def test_settling_without_priority_arg_is_unchanged():
+    """Existing callers that don't pass priority must get the old behaviour."""
+    interrupt = asyncio.Event()
+    start = asyncio.get_running_loop().time()
+    await wait_for_settling(interrupt, window_s=0.05)
+    elapsed = asyncio.get_running_loop().time() - start
+    # Exactly one window (plus scheduling slack).
+    assert 0.04 <= elapsed < 0.2
+
+
+async def test_settling_priority_unset_behaves_like_no_priority():
+    """An unset priority Event must not cause spurious bypass — the gate still
+    waits the full settling window."""
+    interrupt = asyncio.Event()
+    priority = asyncio.Event()  # not set
+    start = asyncio.get_running_loop().time()
+    await wait_for_settling(interrupt, window_s=0.1, priority=priority)
+    elapsed = asyncio.get_running_loop().time() - start
+    assert elapsed >= 0.1

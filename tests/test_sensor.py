@@ -278,6 +278,39 @@ async def test_regex_pass_no_event_without_match():
     assert events == []
 
 
+async def test_regex_pass_propagates_priority_to_event_payload():
+    """Priority patterns (password) must mark their PATTERN_MATCH event payload
+    so AgentState can set the priority flag that lets the reasoner bypass
+    settling (§8 fast-password-echo)."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    events: list = []
+
+    async def fake_capture() -> str:
+        return "Please enter sudo Password: "
+
+    scanner = RegexScanner(DEFAULT_PATTERNS, capture=fake_capture, on_event=events.append)
+    await scanner.scan_once()
+    match_event = next(e for e in events if e.payload.get("name") == "password")
+    assert match_event.payload.get("priority") is True
+
+
+async def test_regex_pass_non_priority_events_have_priority_false():
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    events: list = []
+
+    async def fake_capture() -> str:
+        return "error: boom"
+
+    scanner = RegexScanner(DEFAULT_PATTERNS, capture=fake_capture, on_event=events.append)
+    await scanner.scan_once()
+    err_event = next(e for e in events if e.payload.get("name") == "error")
+    assert err_event.payload.get("priority") is False
+
+
 async def test_regex_pass_debounce_survives_wallclock_jump(monkeypatch):
     """Wall-clock jumping backward (NTP resync) must NOT stall scans."""
     from tmuxllm.classifier import DEFAULT_PATTERNS

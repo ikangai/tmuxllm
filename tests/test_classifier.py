@@ -132,3 +132,42 @@ def test_matcher_sample_truncated_to_120_chars():
     hits = m.scan(text)
     error_hits = [h for h in hits if h.name == "error"]
     assert len(error_hits[0].sample) == 120
+
+
+def test_password_pattern_is_marked_priority():
+    """`sudo` echoes `Password:` and times out in seconds — the reasoner must
+    bypass its settling window for this specific match so the LLM responds
+    before the echo window closes (design §8 fast-password-echo risk)."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+
+    password = next(p for p in DEFAULT_PATTERNS if p.name == "password")
+    assert password.priority is True
+
+
+def test_non_password_patterns_are_not_priority():
+    """Priority is reserved for time-sensitive patterns. Everything else (errors,
+    y/N prompts, REPL prompts) must go through the normal settling gate."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+
+    for p in DEFAULT_PATTERNS:
+        if p.name == "password":
+            continue
+        assert p.priority is False, f"{p.name} must not default to priority"
+
+
+def test_matcher_propagates_priority_to_hit():
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    hits = m.scan("sudo Password: ")
+    pw_hit = next(h for h in hits if h.name == "password")
+    assert pw_hit.priority is True
+
+
+def test_matcher_non_priority_hits_have_priority_false():
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    hits = m.scan("error: boom")
+    err_hit = next(h for h in hits if h.name == "error")
+    assert err_hit.priority is False
