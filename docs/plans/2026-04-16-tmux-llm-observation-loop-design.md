@@ -342,11 +342,11 @@ api_base: http://localhost:11434
 context_window: 8192
 tool_use_native: true
 prompt_caching: false
-layer2_max_events: 5          # aggressive compaction for 8k window
+layer2_max_events: 5              # aggressive compaction for 8k window
 layer2_max_age_s: 15
-snapshot_scope: visible_only  # no scrollback in payload
-haiku_fallback: false
-settling_window_ms: 1000      # slower inference → longer settling
+snapshot_scrollback_lines: 0      # no scrollback in payload
+settling_window_ms: 1000          # slower inference → longer settling
+# haiku_fallback_model: null      # deterministic-only (no LLM summariser)
 ```
 
 The payload builder reads this profile and degrades gracefully: small local models → tighter layers, visible-only snapshot, less process detail; Claude Opus → generous history + cached stable prefix.

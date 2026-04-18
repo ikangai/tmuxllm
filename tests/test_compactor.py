@@ -356,6 +356,124 @@ async def test_compactor_stop_cancels_pending_summariser():
     assert cancelled.is_set()
 
 
+async def test_compactor_second_summariser_fires_after_first_completes():
+    """After a summarisation finishes, the `_summarise_task` slot must free
+    up so a later trigger (summary grew further) dispatches a new call.
+    Regression guard: an accidental never-reset would keep the single-in-
+    flight guard stuck permanently after the first call."""
+    state = AgentState()
+    state.rolling_summary = "A" * 200
+    call_count = 0
+
+    async def fast_summariser(rolling: str) -> str | None:
+        nonlocal call_count
+        call_count += 1
+        # Return something below the trigger so _last_summarised_len
+        # is small and the next growth will retrigger.
+        return "X"
+
+    comp = BackgroundCompactor(
+        state,
+        max_age_s=60.0,
+        poll_s=0.01,
+        summariser=fast_summariser,
+        summariser_trigger_chars=50,
+    )
+    task = asyncio.create_task(comp.run())
+
+    # Wait for the first summariser to finish (rolling_summary becomes "X").
+    deadline = asyncio.get_running_loop().time() + 1.0
+    while asyncio.get_running_loop().time() < deadline and call_count < 1:  # noqa: ASYNC110
+        await asyncio.sleep(0.005)
+    assert call_count == 1
+
+    # Now grow the summary again past the trigger.
+    state.rolling_summary = "B" * 300
+    deadline = asyncio.get_running_loop().time() + 1.0
+    while asyncio.get_running_loop().time() < deadline and call_count < 2:  # noqa: ASYNC110
+        await asyncio.sleep(0.005)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    assert call_count >= 2, f"second summariser call never fired; got {call_count}"
+
+
+async def test_compactor_no_retrigger_when_summary_stays_above_threshold():
+    """Back-off: if Haiku's compressed output is STILL above the trigger
+    (legitimately rich session), the next poll must NOT spawn another
+    call. Only genuine growth past the last-summarised length re-triggers.
+    Without this guard we'd burn one Haiku call per poll_s forever."""
+    state = AgentState()
+    state.rolling_summary = "A" * 300
+    call_count = 0
+
+    async def noop_summariser(rolling: str) -> str | None:
+        nonlocal call_count
+        call_count += 1
+        # Return a compressed summary that's STILL over the 50-char trigger.
+        return "X" * 100
+
+    comp = BackgroundCompactor(
+        state,
+        max_age_s=60.0,
+        poll_s=0.005,  # many ticks during the test window
+        summariser=noop_summariser,
+        summariser_trigger_chars=50,
+    )
+    task = asyncio.create_task(comp.run())
+    # Let many polls happen.
+    await asyncio.sleep(0.1)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    # Exactly one summarisation despite many polls over-trigger.
+    assert call_count == 1, (
+        f"expected exactly one call (back-off), got {call_count} — "
+        f"the oscillation guard is not working"
+    )
+
+
+async def test_compactor_retriggers_only_after_further_growth():
+    """Positive case for the back-off watermark: after a summarisation
+    whose output is over-trigger, re-spawn only when the summary grows
+    strictly larger than the last summarised length."""
+    state = AgentState()
+    state.rolling_summary = "A" * 200
+    call_count = 0
+
+    async def halving_summariser(rolling: str) -> str | None:
+        nonlocal call_count
+        call_count += 1
+        # Compress to half length; still over the 50-char trigger.
+        return "X" * (len(rolling) // 2)
+
+    comp = BackgroundCompactor(
+        state,
+        max_age_s=60.0,
+        poll_s=0.005,
+        summariser=halving_summariser,
+        summariser_trigger_chars=50,
+    )
+    task = asyncio.create_task(comp.run())
+
+    # First call runs, rolling becomes "X" * 100.
+    deadline = asyncio.get_running_loop().time() + 1.0
+    while asyncio.get_running_loop().time() < deadline and call_count < 1:  # noqa: ASYNC110
+        await asyncio.sleep(0.005)
+    assert call_count == 1
+
+    # Still over trigger but not grown → back-off holds.
+    await asyncio.sleep(0.05)
+    assert call_count == 1
+
+    # Explicit growth past the last summarised length.
+    state.rolling_summary = "B" * 300
+    deadline = asyncio.get_running_loop().time() + 1.0
+    while asyncio.get_running_loop().time() < deadline and call_count < 2:  # noqa: ASYNC110
+        await asyncio.sleep(0.005)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    assert call_count == 2
+
+
 async def test_compactor_no_op_when_summariser_returns_empty_string():
     """Empty-string return must be treated as "no useful compression", same
     as None — don't blank the rolling_summary on a confused LLM."""

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -14,6 +13,10 @@ from .state import AgentState
 # MUST return None (not raise) on any upstream failure — rate limit, auth,
 # network — so the deterministic summary keeps growing until next attempt.
 # Implementations are expected to be I/O-bound and may take seconds.
+# Empty / whitespace-only returns are treated as failure too (the compactor
+# keeps the deterministic summary); this conflates two cases ("LLM gave up"
+# vs "nothing worth summarising") but the false-positive cost is one extra
+# poll cycle of deterministic growth, which is negligible.
 Summariser = Callable[[str], Awaitable[str | None]]
 
 # System prompt for the Haiku fallback. Kept terse: the model's job is to
@@ -132,6 +135,12 @@ class BackgroundCompactor:
     _summarise_task: asyncio.Task[None] | None = field(
         init=False, default=None, repr=False
     )
+    # Back-off watermark: the rolling_summary length at which the last
+    # summariser call completed. A subsequent trigger requires the summary
+    # to grow strictly larger — otherwise a summary that legitimately
+    # cannot be compressed below the trigger would re-spawn Haiku every
+    # poll tick forever (W3 from the post-commit review).
+    _last_summarised_len: int = field(init=False, default=0, repr=False)
 
     async def run(self) -> None:
         try:
@@ -155,7 +164,14 @@ class BackgroundCompactor:
             return
         if self._summarise_task is not None and not self._summarise_task.done():
             return
-        if len(self.state.rolling_summary) <= self.summariser_trigger_chars:
+        # Two conditions must both hold: summary exceeds the trigger AND
+        # has grown since the last successful summarisation. The second
+        # prevents the oscillation case where Haiku's output is still
+        # over-trigger — without it we'd spawn a call every poll tick.
+        summary_len = len(self.state.rolling_summary)
+        if summary_len <= self.summariser_trigger_chars:
+            return
+        if summary_len <= self._last_summarised_len:
             return
         self._summarise_task = asyncio.create_task(self._summarise_once())
 
@@ -179,22 +195,39 @@ class BackgroundCompactor:
             return
         # Race reconciliation: if the deterministic compactor appended new
         # content while Haiku was running, preserve it as a trailing block
-        # after the compressed prefix. Diverged prefix (unexpected) falls
-        # back to the compressed text alone.
+        # after the compressed prefix. Under today's single-writer invariant
+        # the else branch is unreachable; leaving it inert (don't clobber an
+        # unknown writer's work) is the defence-in-depth choice if a second
+        # writer is ever introduced.
         current = self.state.rolling_summary
         if current.startswith(snapshot):
             tail = current[len(snapshot):]
             self.state.rolling_summary = new_stripped + tail
-        else:
-            self.state.rolling_summary = new_stripped
+        # else: diverged — someone else wrote; keep their version rather
+        #       than clobber with our compressed-only text.
+        self._last_summarised_len = len(self.state.rolling_summary)
 
     async def _cancel_pending_summariser(self) -> None:
+        """Cancel an in-flight summariser, bounded by a short deadline.
+
+        Some provider SDKs wrap HTTP I/O in `asyncio.to_thread`, which is
+        NOT cancellable — the thread keeps running until the provider's
+        own timeout fires (up to 30s via `make_haiku_summariser`'s
+        default). The agent's TaskGroup shutdown path is normally
+        sub-second; blocking it on that worst case is unacceptable, so
+        we wait at most 2s for the cancellation to land and orphan the
+        task if it refuses to die.
+
+        `asyncio.wait` — unlike `wait_for` — doesn't re-cancel on timeout
+        (we've already cancelled) and doesn't re-raise the task's
+        exception, so a failed/cancelled summariser's exception doesn't
+        surface during shutdown.
+        """
         task = self._summarise_task
         if task is None or task.done():
             return
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await task
+        await asyncio.wait({task}, timeout=2.0)
 
     def stop(self) -> None:
         self._stop.set()
