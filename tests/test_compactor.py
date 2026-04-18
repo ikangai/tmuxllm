@@ -132,3 +132,333 @@ async def test_compactor_does_nothing_when_no_eviction():
     await asyncio.wait_for(task, timeout=1.0)
     # Nothing evicted (event is too young).
     assert state.rolling_summary == ""
+
+
+# --- Haiku semantic-compaction fallback (design §7 (z), deferred in Phase 0) ---
+
+
+async def test_compactor_without_summariser_is_unchanged():
+    """Regression guard: a compactor built without a summariser must keep
+    the deterministic-only behaviour that all prior tests rely on."""
+    state = AgentState()
+    state.push(Event(ts=1.0, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={"to": "x"}))
+    comp = BackgroundCompactor(state, max_age_s=0.01, poll_s=0.005, summariser=None)
+    task = asyncio.create_task(comp.run())
+    await asyncio.sleep(0.05)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    # Deterministic summary produced; nothing else touched.
+    assert "cmd=x" in state.rolling_summary
+
+
+async def test_compactor_summariser_fires_when_rolling_summary_exceeds_trigger():
+    """Once the deterministic summary crosses the size budget, the summariser
+    is invoked with the current rolling_summary and its return value replaces
+    it. Runs in background so the compactor's own tick isn't blocked."""
+    state = AgentState()
+    state.rolling_summary = "x" * 100  # well over the trigger below
+    called_with: list[str] = []
+
+    async def fake_summariser(rolling: str) -> str | None:
+        called_with.append(rolling)
+        return "COMPRESSED"
+
+    comp = BackgroundCompactor(
+        state,
+        max_age_s=60.0,
+        poll_s=0.01,
+        summariser=fake_summariser,
+        summariser_trigger_chars=50,
+    )
+    task = asyncio.create_task(comp.run())
+    await asyncio.sleep(0.1)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+
+    assert called_with == ["x" * 100]
+    assert state.rolling_summary == "COMPRESSED"
+
+
+async def test_compactor_summariser_below_trigger_is_not_called():
+    state = AgentState()
+    state.rolling_summary = "short"
+    called = []
+
+    async def fake_summariser(rolling: str) -> str | None:
+        called.append(rolling)
+        return "COMPRESSED"
+
+    comp = BackgroundCompactor(
+        state,
+        max_age_s=60.0,
+        poll_s=0.01,
+        summariser=fake_summariser,
+        summariser_trigger_chars=100,
+    )
+    task = asyncio.create_task(comp.run())
+    await asyncio.sleep(0.05)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    assert called == []
+    assert state.rolling_summary == "short"
+
+
+async def test_compactor_summariser_failure_preserves_summary():
+    """If the summariser returns None (rate-limit, auth failure, network),
+    the deterministic rolling_summary must be preserved intact so the next
+    attempt has the same-or-larger input to try again."""
+    state = AgentState()
+    state.rolling_summary = "x" * 200
+    attempts = []
+
+    async def failing_summariser(rolling: str) -> str | None:
+        attempts.append(rolling)
+        return None  # simulate rate-limit / auth failure
+
+    comp = BackgroundCompactor(
+        state,
+        max_age_s=60.0,
+        poll_s=0.02,
+        summariser=failing_summariser,
+        summariser_trigger_chars=50,
+    )
+    task = asyncio.create_task(comp.run())
+    await asyncio.sleep(0.08)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    assert state.rolling_summary == "x" * 200  # untouched
+    assert attempts, "summariser should have been called at least once"
+
+
+async def test_compactor_summariser_exception_does_not_crash_loop():
+    """Telemetry-grade resilience — any exception from the summariser must
+    be swallowed so a buggy provider/network can't take down the agent."""
+    state = AgentState()
+    state.rolling_summary = "x" * 200
+
+    async def crashy_summariser(rolling: str) -> str | None:
+        raise RuntimeError("provider exploded")
+
+    comp = BackgroundCompactor(
+        state,
+        max_age_s=60.0,
+        poll_s=0.02,
+        summariser=crashy_summariser,
+        summariser_trigger_chars=50,
+    )
+    task = asyncio.create_task(comp.run())
+    await asyncio.sleep(0.08)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    # Compactor loop survived; rolling_summary untouched.
+    assert state.rolling_summary == "x" * 200
+
+
+async def test_compactor_single_summariser_in_flight():
+    """Multiple poll ticks while one Haiku call is still running must not
+    spawn concurrent summarisations — wasteful and introduces races on
+    state.rolling_summary."""
+    state = AgentState()
+    state.rolling_summary = "x" * 200
+    call_count = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_summariser(rolling: str) -> str | None:
+        nonlocal call_count
+        call_count += 1
+        started.set()
+        await release.wait()
+        return "COMPRESSED"
+
+    comp = BackgroundCompactor(
+        state,
+        max_age_s=60.0,
+        poll_s=0.005,  # many ticks during the blocked summariser
+        summariser=slow_summariser,
+        summariser_trigger_chars=50,
+    )
+    task = asyncio.create_task(comp.run())
+    await started.wait()
+    # Ensure several poll iterations have happened while the summariser is blocked.
+    await asyncio.sleep(0.05)
+    assert call_count == 1, f"expected exactly one in-flight summariser, got {call_count}"
+    release.set()
+    # Let the call finish, then stop.
+    await asyncio.sleep(0.02)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+
+
+async def test_compactor_summariser_preserves_tail_appended_during_call():
+    """Race: deterministic compactor appends to rolling_summary while Haiku is
+    running. When Haiku returns, we must NOT lose the tail the deterministic
+    compactor added — only replace the prefix that Haiku actually summarised.
+    """
+    state = AgentState()
+    base_summary = "A" * 200
+    state.rolling_summary = base_summary
+    tail_marker = "\nTAIL_APPENDED_DURING_HAIKU"
+    release = asyncio.Event()
+
+    async def blocked_summariser(rolling: str) -> str | None:
+        await release.wait()
+        return "SUMMARY"
+
+    comp = BackgroundCompactor(
+        state,
+        max_age_s=60.0,
+        poll_s=0.005,
+        summariser=blocked_summariser,
+        summariser_trigger_chars=50,
+    )
+    task = asyncio.create_task(comp.run())
+    # Give the summariser a moment to start, capture rolling_summary.
+    await asyncio.sleep(0.02)
+    # Simulate the deterministic compactor appending new content mid-call.
+    state.rolling_summary = base_summary + tail_marker
+    # Now let Haiku return its compressed prefix.
+    release.set()
+    await asyncio.sleep(0.05)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    # The prefix got replaced; the tail survived.
+    assert state.rolling_summary == "SUMMARY" + tail_marker
+
+
+async def test_compactor_stop_cancels_pending_summariser():
+    """On stop(), an in-flight Haiku call must be cancelled so the compactor
+    shuts down promptly rather than waiting for a 30s LLM timeout."""
+    state = AgentState()
+    state.rolling_summary = "x" * 200
+    cancelled = asyncio.Event()
+
+    async def never_returns(rolling: str) -> str | None:
+        try:
+            await asyncio.sleep(10)  # much longer than the test
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return None
+
+    comp = BackgroundCompactor(
+        state,
+        max_age_s=60.0,
+        poll_s=0.01,
+        summariser=never_returns,
+        summariser_trigger_chars=50,
+    )
+    task = asyncio.create_task(comp.run())
+    await asyncio.sleep(0.05)
+    comp.stop()
+    # Must shut down within a reasonable window, NOT 10s.
+    await asyncio.wait_for(task, timeout=1.0)
+    assert cancelled.is_set()
+
+
+async def test_compactor_no_op_when_summariser_returns_empty_string():
+    """Empty-string return must be treated as "no useful compression", same
+    as None — don't blank the rolling_summary on a confused LLM."""
+    state = AgentState()
+    state.rolling_summary = "x" * 200
+
+    async def empty_summariser(rolling: str) -> str | None:
+        return "   \n  "  # whitespace-only
+
+    comp = BackgroundCompactor(
+        state,
+        max_age_s=60.0,
+        poll_s=0.01,
+        summariser=empty_summariser,
+        summariser_trigger_chars=50,
+    )
+    task = asyncio.create_task(comp.run())
+    await asyncio.sleep(0.05)
+    comp.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    assert state.rolling_summary == "x" * 200
+
+
+# --- make_haiku_summariser factory (thin wrapper over litellm.acompletion) ---
+
+
+async def test_make_haiku_summariser_calls_litellm_with_config(monkeypatch):
+    from tmuxllm.compactor import make_haiku_summariser
+
+    captured: dict = {}
+
+    async def fake_acompletion(**kwargs):
+        captured.update(kwargs)
+
+        class _Msg:
+            content = "COMPRESSED"
+
+        class _Choice:
+            message = _Msg()
+
+        class _Resp:
+            choices = [_Choice()]
+
+        return _Resp()
+
+    import litellm
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    summariser = make_haiku_summariser(
+        model="anthropic/claude-haiku-4-5",
+        api_base=None,
+        api_key="sk-fake",
+        timeout_s=15.0,
+    )
+    out = await summariser("long rolling summary")
+    assert out == "COMPRESSED"
+    assert captured["model"] == "anthropic/claude-haiku-4-5"
+    assert captured["api_key"] == "sk-fake"
+    assert captured["timeout"] == 15.0
+    assert any(m["role"] == "system" for m in captured["messages"])
+    assert any("long rolling summary" in m["content"] for m in captured["messages"])
+
+
+async def test_make_haiku_summariser_returns_none_on_exception(monkeypatch):
+    """Provider errors (rate-limit, auth, network) must degrade to None so
+    the compactor keeps the deterministic summary until the next attempt."""
+    from tmuxllm.compactor import make_haiku_summariser
+
+    async def exploding_acompletion(**kwargs):
+        raise RuntimeError("429 rate limited")
+
+    import litellm
+
+    monkeypatch.setattr(litellm, "acompletion", exploding_acompletion)
+
+    summariser = make_haiku_summariser(model="anthropic/claude-haiku-4-5")
+    out = await summariser("x" * 100)
+    assert out is None
+
+
+async def test_make_haiku_summariser_returns_none_on_non_string_content(monkeypatch):
+    """Defensive: some providers return structured content blocks. Until we
+    support those, treat non-string responses as a failure so we don't
+    poison rolling_summary."""
+    from tmuxllm.compactor import make_haiku_summariser
+
+    async def fake_acompletion(**kwargs):
+        class _Msg:
+            content = [{"type": "text", "text": "structured"}]  # not a str
+
+        class _Choice:
+            message = _Msg()
+
+        class _Resp:
+            choices = [_Choice()]
+
+        return _Resp()
+
+    import litellm
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    summariser = make_haiku_summariser(model="anthropic/claude-haiku-4-5")
+    out = await summariser("x" * 100)
+    assert out is None

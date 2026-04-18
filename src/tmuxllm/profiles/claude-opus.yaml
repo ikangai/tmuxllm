@@ -6,3 +6,8 @@ settling_window_ms: 300
 layer2_max_events: 64
 layer2_max_age_s: 60
 snapshot_scrollback_lines: 200
+# Semantic compaction fallback. Triggered when the rolling summary crosses
+# ~8K chars (~2K tokens). Haiku is ~10× cheaper than Opus and keeps the
+# rolling summary dense enough that long sessions don't blow the context.
+haiku_fallback_model: anthropic/claude-haiku-4-5
+haiku_fallback_trigger_chars: 8000

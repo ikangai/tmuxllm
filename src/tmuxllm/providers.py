@@ -20,6 +20,12 @@ class Profile:
     api_base: str | None = None
     api_key_env: str | None = None
     tool_dialect: str = "anthropic"
+    # Semantic-compaction fallback (design §7 (z)). When the rolling_summary
+    # exceeds `haiku_fallback_trigger_chars`, the compactor invokes a small
+    # model (typically Claude Haiku but any LiteLLM model works) to compress
+    # it. `None` disables the fallback — deterministic compaction only.
+    haiku_fallback_model: str | None = None
+    haiku_fallback_trigger_chars: int = 8_000
 
 
 def load_profile(path: str | Path) -> Profile:

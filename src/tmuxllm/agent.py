@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .compactor import BackgroundCompactor
+from .compactor import BackgroundCompactor, Summariser, make_haiku_summariser
 from .dispatcher import Dispatcher, DispatchResult, TmuxPaneExecutor
 from .installer import install_pane_hooks
 from .llm import LiteLLMClient
@@ -134,7 +134,22 @@ async def run_agent(cfg: AgentConfig) -> str:
     )
     executor = TmuxPaneExecutor(tmux=t, pane=cfg.pane, shell_pid=shell_pid)
     dispatcher = Dispatcher(state=state, executor=executor)
-    compactor = BackgroundCompactor(state=state, max_age_s=profile.layer2_max_age_s)
+
+    # Haiku fallback (design §7 (z)): opt-in per profile. Uses the same
+    # credentials env as the primary model unless the profile overrides it.
+    summariser: Summariser | None = None
+    if profile.haiku_fallback_model:
+        summariser = make_haiku_summariser(
+            model=profile.haiku_fallback_model,
+            api_base=profile.api_base,
+            api_key=os.environ.get(api_key_env),
+        )
+    compactor = BackgroundCompactor(
+        state=state,
+        max_age_s=profile.layer2_max_age_s,
+        summariser=summariser,
+        summariser_trigger_chars=profile.haiku_fallback_trigger_chars,
+    )
 
     # Default-error so an unexpected exit path reads as a failure rather than
     # a silent "success" in the return string.
