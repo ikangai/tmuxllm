@@ -8,10 +8,13 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .agent import AgentConfig, run_agent
 from .providers import list_bundled_profiles, resolve_profile
-from .reasoner import Decision
+
+if TYPE_CHECKING:
+    from .reasoner import Decision
 
 
 def _spawn_session(cwd: str) -> tuple[str, str]:
