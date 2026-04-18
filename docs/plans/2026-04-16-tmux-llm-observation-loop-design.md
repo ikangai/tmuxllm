@@ -182,8 +182,8 @@ Bucket parameters are overridable per capability profile (see §7). A slow local
 
 - The bucket lives inside `AgentState` (one per pane, same as `epoch` / `interrupt`).
 - `AgentState.push(event)`:
-  - HIGH tier → epoch++, interrupt.set(), append (instant tip, bypasses bucket).
-  - LOW tier → append, call `bucket.drip(weight, now_mono)`; if it tips, epoch++, interrupt.set().
+  - HIGH tier → append, drain the bucket, epoch++, interrupt.set(). Draining is required: any pending LOW weight would otherwise let the watchdog fire a redundant second wake for the same reasoning cycle.
+  - LOW tier → append, call `bucket.drip(weight, now_mono)`; if it tips, drain, epoch++, interrupt.set().
   - NOISE → drop.
 - The pipeline's existing 100ms scan loop calls `state.tick(now_mono)`, which runs `bucket.poll(now_mono)`; if it tips, epoch++, interrupt.set(). This is how the max-wait watchdog fires without a new drip.
 

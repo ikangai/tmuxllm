@@ -11,7 +11,6 @@ from .events import Event, Kind, Tier
 _WEIGHTS: dict[Kind, float] = {
     Kind.ACTIVITY: 1.0,
 }
-_DEFAULT_WEIGHT: float = 1.0
 
 
 @dataclass
@@ -43,16 +42,23 @@ class ShishiOdoshiBucket:
         self._leak_to(now_mono)
         return self._check_tip(now_mono)
 
+    def drain(self, now_mono: float) -> None:
+        """Dump accumulated level to zero. Called on every tip (internal) and
+        on HIGH-tier instant tips (external — see AgentState._tip)."""
+        self._level = 0.0
+        self._first_nonempty_mono = None
+        self._last_leak_mono = now_mono
+
     def _check_tip(self, now_mono: float) -> bool:
         if self._level >= self.capacity:
-            self._drain(now_mono)
+            self.drain(now_mono)
             return True
         if (
             self._level > 0.0
             and self._first_nonempty_mono is not None
             and (now_mono - self._first_nonempty_mono) >= self.max_wait_s
         ):
-            self._drain(now_mono)
+            self.drain(now_mono)
             return True
         return False
 
@@ -65,11 +71,6 @@ class ShishiOdoshiBucket:
             self._level = max(0.0, self._level - self.leak_rate * dt)
             if self._level <= 0.0:
                 self._first_nonempty_mono = None
-        self._last_leak_mono = now_mono
-
-    def _drain(self, now_mono: float) -> None:
-        self._level = 0.0
-        self._first_nonempty_mono = None
         self._last_leak_mono = now_mono
 
 
@@ -92,11 +93,11 @@ class AgentState:
             self._log.popleft()
         self._log.append((now_mono, ev))
         if ev.tier is Tier.HIGH:
-            self._tip()
+            self._tip(now_mono)
             return
-        weight = _WEIGHTS.get(ev.kind, _DEFAULT_WEIGHT)
+        weight = _WEIGHTS.get(ev.kind, 1.0)
         if self.bucket.drip(weight, now_mono):
-            self._tip()
+            self._tip(now_mono)
 
     def tick(self, now_mono: float | None = None) -> bool:
         """Advance the bucket watchdog from the pipeline scan loop.
@@ -106,11 +107,15 @@ class AgentState:
         """
         mono = time.monotonic() if now_mono is None else now_mono
         if self.bucket.poll(mono):
-            self._tip()
+            self._tip(mono)
             return True
         return False
 
-    def _tip(self) -> None:
+    def _tip(self, now_mono: float) -> None:
+        # A HIGH-tier path may have bypassed bucket.drip but pending LOW weight
+        # could still be sitting in the bucket. Drain it so a later watchdog
+        # doesn't produce a redundant second wake for the same reasoning cycle.
+        self.bucket.drain(now_mono)
         self.epoch += 1
         self.interrupt.set()
 

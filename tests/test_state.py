@@ -74,16 +74,33 @@ def test_evict_older_than_returns_and_drops(monkeypatch):
     assert [e.ts for e in s.recent_events()] == [200.0, 300.0]
 
 
-def test_low_tier_burst_tips_bucket_and_bumps_epoch_once():
-    """Many LOW events within one tick should fill the bucket and wake the
-    reasoner exactly once — not once per event."""
-    s = AgentState(bucket=ShishiOdoshiBucket(capacity=3.0, leak_rate=0.0))
+def test_low_tier_burst_tips_bucket_bounded():
+    """10 LOW events with cap=3, leak=0, no watchdog → tips at drip 3/6/9 → epoch=3."""
+    s = AgentState(bucket=ShishiOdoshiBucket(capacity=3.0, leak_rate=0.0, max_wait_s=1e9))
     for _ in range(10):
         s.push(mk(Kind.ACTIVITY, Tier.LOW))
-    # 10 drips with capacity=3: tips at drip 3, 6, 9 (refills + tips each time).
-    # Exact epoch count isn't the invariant we care about; what matters is
-    # (a) epoch moved up, (b) it moved less than the number of events.
-    assert 0 < s.epoch < 10
+    assert s.epoch == 3
+
+
+def test_high_tier_drains_bucket(monkeypatch):
+    """A HIGH-tier event must drain pending LOW weight so the watchdog can't
+    re-tip for the same reasoning cycle after an instant-tip already fired."""
+    import tmuxllm.state as state_mod
+
+    mono = [0.0]
+    monkeypatch.setattr(state_mod.time, "monotonic", lambda: mono[0])
+
+    s = AgentState(bucket=ShishiOdoshiBucket(capacity=100.0, leak_rate=0.0, max_wait_s=1.0))
+    # Build up pending LOW weight, then fire HIGH before watchdog.
+    mono[0] = 0.0
+    s.push(mk(Kind.ACTIVITY, Tier.LOW))
+    mono[0] = 0.5
+    s.push(mk(Kind.PROMPT_READY, Tier.HIGH))
+    assert s.epoch == 1
+    # Advance past max_wait; without the drain the watchdog would tip here.
+    mono[0] = 2.0
+    assert s.tick() is False
+    assert s.epoch == 1
 
 
 async def test_low_tier_burst_sets_interrupt_flag():
