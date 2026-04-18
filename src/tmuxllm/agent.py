@@ -37,15 +37,27 @@ _DEFAULT_SYSTEM_PROMPT = (
 
 
 def _default_session_log_path() -> Path:
-    """Auto-generate a per-run session log path under the user's cache dir.
+    """Auto-generate a per-run session log path.
 
-    Path is stable per-run and unique-enough (pid + monotonic-derived token)
-    to avoid collisions when multiple agents run in parallel. Replay logs
-    accumulate here; housekeeping is the deployer's job (§8 security).
+    Location follows XDG: `$XDG_STATE_HOME/tmuxllm/` if set, else
+    `~/.local/state/tmuxllm/`. State (not cache), because session logs
+    contain secrets-in-payload and must outlive reboots only if the user
+    asks — they aren't reproducible cache data. See README §Security and
+    design §8 known risk #7.
+
+    Path is unique per run (pid + monotonic-derived token) so parallel
+    agents don't collide on a shared file. Logs accumulate here;
+    housekeeping is the deployer's job.
     """
+    state_home = os.environ.get("XDG_STATE_HOME")
+    base = (
+        Path(state_home) / "tmuxllm"
+        if state_home
+        else Path.home() / ".local" / "state" / "tmuxllm"
+    )
     stamp = time.strftime("%Y%m%dT%H%M%S")
     token = f"{os.getpid()}-{int(time.monotonic() * 1000) & 0xFFFF:04x}"
-    return Path.home() / ".cache" / "tmuxllm" / f"session-{stamp}-{token}.jsonl"
+    return base / f"session-{stamp}-{token}.jsonl"
 
 
 @dataclass
@@ -57,10 +69,12 @@ class AgentConfig:
     system_prompt: str = _DEFAULT_SYSTEM_PROMPT
     tmux_socket: str | None = None  # None → default tmux socket
     on_decision: Callable[[Decision], None] | None = None
-    # Structured session log (events + decisions + dispatch results) for
-    # post-hoc analysis. Default: auto-generate under ~/.cache/tmuxllm/.
-    # Set to Path("/dev/null") or a sentinel to disable, or provide your own
-    # path to pin it. Design §8 known risk #7.
+    # Structured session replay log (events + decisions + dispatch results)
+    # for post-hoc analysis — design §8 known risk #7.
+    # `session_log_enabled=False` → no file written (CLI `--no-session-log`).
+    # `session_log_path=None, enabled=True` → auto-generate under XDG state.
+    # `session_log_path=Path(...), enabled=True` → pin to PATH.
+    session_log_enabled: bool = True
     session_log_path: Path | None = None
 
 
@@ -75,14 +89,14 @@ async def run_agent(cfg: AgentConfig) -> str:
     t = TmuxClient(socket=cfg.tmux_socket)
     shell_pid = await t.pane_pid(cfg.pane)
 
-    # Resolve the session-log path. `None` → auto-generate a per-run path.
-    # Path(os.devnull) → disable entirely (the CLI `--no-session-log` uses
-    # this sentinel; we translate here rather than opening /dev/null and
-    # tripping fchmod on a non-regular file).
-    if cfg.session_log_path is None:
-        resolved_log_path: Path | None = _default_session_log_path()
-    elif cfg.session_log_path == Path(os.devnull):
-        resolved_log_path = None
+    # Resolve the session-log path:
+    #   enabled=False → disabled (no file written)
+    #   enabled=True,  path=None → auto-generate under XDG state
+    #   enabled=True,  path=<...> → pin to <...>
+    if not cfg.session_log_enabled:
+        resolved_log_path: Path | None = None
+    elif cfg.session_log_path is None:
+        resolved_log_path = _default_session_log_path()
     else:
         resolved_log_path = cfg.session_log_path
     session_logger = SessionLogger(path=resolved_log_path)

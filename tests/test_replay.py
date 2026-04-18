@@ -136,6 +136,49 @@ def test_session_logger_disabled_path_is_noop(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_session_logger_constructor_failure_falls_back_to_disabled(tmp_path, capsys):
+    """Telemetry must never crash the agent — at setup OR at write time.
+    If the log path is unmakeable (parent is a file not a dir, symlink,
+    chmod-refusing filesystem), the constructor degrades to the disabled
+    state silently (with a stderr note) rather than raising."""
+    # Make the parent path a file, so mkdir(parents=True, exist_ok=True)
+    # will try to create a directory whose parent is a file → FileExistsError.
+    broken_parent = tmp_path / "not_a_dir"
+    broken_parent.write_text("I am a file, not a directory")
+    bogus_log_path = broken_parent / "session.jsonl"
+
+    logger = SessionLogger(path=bogus_log_path)
+    # Must NOT raise — falls back to disabled state.
+    logger.log_event(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    logger.close()
+
+    # Nothing written; disabled logger has _file = None.
+    assert logger._file is None
+    # Helpful signal surfaced on stderr so the user knows replay is off.
+    stderr = capsys.readouterr().err
+    assert "session log disabled" in stderr
+
+
+def test_session_logger_constructor_rejects_symlink_at_path(tmp_path, capsys):
+    """Same attack vector as pane log — if an attacker pre-plants a symlink
+    at the log path, O_NOFOLLOW raises; we fall back to disabled."""
+    import os
+
+    target = tmp_path / "attacker_target.txt"
+    target.write_text("do not overwrite me")
+    log_path = tmp_path / "session.jsonl"
+    os.symlink(target, log_path)
+
+    logger = SessionLogger(path=log_path)
+    logger.log_event(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    logger.close()
+
+    assert logger._file is None
+    assert target.read_text() == "do not overwrite me"
+    stderr = capsys.readouterr().err
+    assert "session log disabled" in stderr
+
+
 def test_state_on_push_fires_for_non_noise_events():
     """AgentState.on_push must receive non-NOISE events so the SessionLogger
     can hook in at a single place rather than wrapping push() everywhere."""
@@ -233,13 +276,12 @@ async def test_run_agent_writes_session_log(short_tmp, tmux_server, pane_id, mon
 
 
 @pytest.mark.tmux
-async def test_run_agent_no_session_log_sentinel_disables_logging(
+async def test_run_agent_session_log_enabled_false_disables_logging(
     short_tmp, tmux_server, pane_id, monkeypatch,
 ):
-    """AgentConfig.session_log_path=Path(os.devnull) should disable the log
-    entirely — matches the --no-session-log CLI flag's wire representation."""
-    import os
-
+    """AgentConfig.session_log_enabled=False must disable the log entirely —
+    matches the --no-session-log CLI flag. Cleaner than a magic-path
+    sentinel: the intent is explicit and can't collide with a legitimate path."""
     from tmuxllm.agent import AgentConfig, run_agent
     from tmuxllm.providers import list_bundled_profiles
 
@@ -266,11 +308,55 @@ async def test_run_agent_no_session_log_sentinel_disables_logging(
         goal="emit done",
         profile_path=profile_name,
         tmux_socket=tmux_server,
-        session_log_path=Path(os.devnull),
+        session_log_enabled=False,
     )
-    # Must not raise (no fchmod on /dev/null); must not create anything.
+    # Must not raise; must not create any session log file.
     await run_agent(cfg)
-    # short_tmp should contain only the agent socket + pane_log, not a
-    # session log.
     names = {p.name for p in short_tmp.iterdir()}
     assert "session.jsonl" not in names
+
+
+@pytest.mark.tmux
+async def test_run_agent_default_log_path_respects_xdg_state_home(
+    short_tmp, tmux_server, pane_id, monkeypatch,
+):
+    """XDG_STATE_HOME must override the default log location. Session logs
+    aren't cache data — they contain secrets — so they belong in state,
+    not in ~/.cache/. Parametric by env var so admins can point them
+    elsewhere without code changes."""
+    from tmuxllm.agent import AgentConfig, run_agent
+    from tmuxllm.providers import list_bundled_profiles
+
+    profile_name = next(iter(list_bundled_profiles()))
+
+    xdg_state = short_tmp / "xdg_state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg_state))
+
+    from tmuxllm import agent as agent_mod
+
+    class _InstantDoneLLM:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def stream(self, *, messages, tools):
+            yield {
+                "type": "tool_use",
+                "name": "done",
+                "input": {"summary": "stub", "exit_status": "success"},
+            }
+
+    monkeypatch.setattr(agent_mod, "LiteLLMClient", _InstantDoneLLM)
+
+    cfg = AgentConfig(
+        pane=pane_id,
+        socket_path=str(short_tmp / "agent.sock"),
+        goal="emit done",
+        profile_path=profile_name,
+        tmux_socket=tmux_server,
+        # No session_log_path → auto-generate using XDG_STATE_HOME.
+    )
+    await run_agent(cfg)
+    tmuxllm_state = xdg_state / "tmuxllm"
+    assert tmuxllm_state.exists()
+    logs = list(tmuxllm_state.glob("session-*.jsonl"))
+    assert len(logs) == 1, f"expected one session log, got {[p.name for p in logs]}"

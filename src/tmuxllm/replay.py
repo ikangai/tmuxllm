@@ -64,6 +64,11 @@ class SessionLogger:
     `path=None` yields a disabled logger — all methods no-op. Useful for
     tests or opt-out deployments. File creation uses `O_CREAT | O_NOFOLLOW`
     + `fchmod(0o600)` to mirror the pane-log hardening.
+
+    Construction failures (permissions, symlink refusal, disk full, FUSE
+    filesystem without chmod support) also degrade to disabled rather than
+    crashing the agent — the "telemetry must never crash the primary loop"
+    contract applies to setup too, not just writes.
     """
 
     def __init__(self, path: Path | None) -> None:
@@ -71,23 +76,43 @@ class SessionLogger:
         self._file: TextIOWrapper | None = None
         if path is None:
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Same hardening pattern as TmuxClient.ensure_pane_log — avoid
-        # symlink redirect, ensure 0o600 on both create and reuse.
         try:
-            fd = os.open(
-                path,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW,
-                0o600,
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Same hardening pattern as TmuxClient.ensure_pane_log — avoid
+            # symlink redirect, ensure 0o600 on both create and reuse.
+            try:
+                fd = os.open(
+                    path,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW,
+                    0o600,
+                )
+            except FileExistsError:
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+            os.fchmod(fd, 0o600)
+            self._file = os.fdopen(fd, "a", encoding="utf-8")
+        except Exception as e:
+            # Fall back to disabled state. Surface *why* on stderr so a user
+            # inspecting a run can tell replay is off vs failing silently.
+            # Uses print (not logging) to match the CLI's existing UX.
+            import sys as _sys
+
+            print(
+                f"tmuxllm: session log disabled ({type(e).__name__}: {e})",
+                file=_sys.stderr,
             )
-        except FileExistsError:
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
-        os.fchmod(fd, 0o600)
-        self._file = os.fdopen(fd, "a", encoding="utf-8")
+            self._file = None
 
     def _write(self, record_type: str, data: dict[str, Any]) -> None:
         """Serialise one envelope line. Swallow I/O errors — replay logs are
-        telemetry; never crash the agent loop because the disk filled up."""
+        telemetry; never crash the agent loop because the disk filled up.
+
+        Atomicity: this runs on a single-threaded asyncio event loop, so the
+        write+flush pair is serialised by the scheduler — another coroutine
+        cannot interleave a second write between our write() and flush().
+        The file is opened `O_APPEND` so each syscall is atomic-per-writer
+        even across processes (the pid+token in the default path keeps
+        parallel agents on distinct files regardless).
+        """
         if self._file is None:
             return
         record = {"ts": time.time(), "type": record_type, "data": data}

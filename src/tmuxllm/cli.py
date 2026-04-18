@@ -164,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
     # --session-log PATH pins; otherwise let AgentConfig auto-generate.
     cfg_kwargs: dict = {}
     if args.no_session_log:
-        cfg_kwargs["session_log_path"] = Path(os.devnull)
+        cfg_kwargs["session_log_enabled"] = False
     elif args.session_log is not None:
         cfg_kwargs["session_log_path"] = Path(args.session_log)
 

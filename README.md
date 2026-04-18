@@ -42,7 +42,9 @@ Power-user flags:
 - `--keep` — leave the spawned session alive after exit for inspection.
 - `--session-log PATH` — pin the JSONL replay log (events + decisions +
   dispatch results) to PATH. Default: auto-generated under
-  `~/.cache/tmuxllm/session-<ts>-<token>.jsonl`.
+  `$XDG_STATE_HOME/tmuxllm/` (falls back to `~/.local/state/tmuxllm/`).
+  Logs accumulate here and contain pane output — see §Security for
+  cleanup responsibilities.
 - `--no-session-log` — disable the replay log entirely.
 
 For local development, `pip install -e '.[dev]'` inside a venv works too.
@@ -146,11 +148,21 @@ receive full pane content. Assume the provider retains prompts.
 **The audit log is a file.** `tmuxllm` writes every byte the pane
 produces to `<log_dir>/tmuxllm-panelog-<socket>-<pane>.log`
 (default `log_dir` is `/tmp`; the path comes out of
-`TmuxClient.pane_log_path`). Contents inherit your umask — typically
-world-readable on a multi-user host. The file is not rotated or cleaned
+`TmuxClient.pane_log_path`). The file is pre-chmod'd 0o600 so it isn't
+world-readable under a default umask, but it isn't rotated or cleaned
 on exit. Clean it up explicitly when you're done if it matters, and
-set an explicit `log_dir` inside a private directory in multi-user
-deployments.
+set an explicit `log_dir` inside a private directory on multi-user
+hosts (also protects against symlink substitution in `/tmp`).
+
+**The replay log is a file too.** By default `tmuxllm` writes a JSONL
+replay log with every event, decision, and dispatch result to
+`$XDG_STATE_HOME/tmuxllm/session-<ts>-<token>.jsonl` (fallback
+`~/.local/state/tmuxllm/`). Same 0o600 + O_NOFOLLOW hardening as the
+pane log. Contents include tool-call args and full event payloads, so
+any secret captured by `capture-pane` lives in this file too. The log
+is not rotated or cleaned — disable with `--no-session-log` on runs
+where persistence isn't needed, or prune the state directory
+periodically.
 
 ### Mitigation (in rough order of protection)
 
