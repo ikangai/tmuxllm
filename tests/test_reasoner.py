@@ -399,6 +399,165 @@ async def test_reason_loop_no_priority_waits_full_settling():
     assert elapsed >= 0.15
 
 
+# --- Malformed tool-call parser retry (§8 known risk #4) ---
+
+
+async def test_reasoner_retries_malformed_args_then_succeeds():
+    """If the LLM's first tool-use has unparseable args (the `_raw` fallback
+    from llm.py's JSON parser), the reasoner must re-call with a retry hint
+    and accept the second, well-formed attempt — not propagate the garbage."""
+    malformed = FakeToolCall(name="send_text", args={"_raw": '{"text": "ls'})
+    valid = FakeToolCall(name="send_text", args={"text": "ls"})
+    llm = FakeLLM(responses=[malformed, valid])
+    state = AgentState()
+    r = Reasoner(llm=llm, state=state, build_payload=stub_payload, system_prompt="sys")
+    decision = await r.reason_once()
+    assert decision.tool_call.name == "send_text"
+    assert decision.tool_call.args == {"text": "ls"}
+    # FakeLLM was called twice — retry landed.
+    assert llm._idx == 2
+
+
+async def test_reasoner_exhausts_retries_falls_back_to_observe():
+    """After max_parser_retries attempts that all fail to parse, the decision
+    degrades to `observe` with a diagnostic note — better than feeding garbage
+    into the Dispatcher (which would just return UNKNOWN_TOOL) and burning an
+    LLM cycle to nothing."""
+    malformed = FakeToolCall(name="send_text", args={"_raw": '{"text": "oops'})
+    llm = FakeLLM(responses=[malformed, malformed, malformed])
+    state = AgentState()
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="sys",
+        max_parser_retries=2,  # 3 total attempts
+    )
+    decision = await r.reason_once()
+    assert decision.tool_call.name == "observe"
+    assert "malformed" in decision.tool_call.args.get("note", "").lower()
+    assert llm._idx == 3  # all attempts used
+
+
+async def test_reasoner_no_retry_when_first_attempt_succeeds():
+    """A well-formed first attempt must not trigger a speculative retry —
+    retries cost a full LLM round-trip each."""
+    valid = FakeToolCall(name="observe", args={})
+    llm = FakeLLM(responses=[valid])
+    state = AgentState()
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="sys",
+        max_parser_retries=3,
+    )
+    decision = await r.reason_once()
+    assert decision.tool_call.name == "observe"
+    assert llm._idx == 1  # no retries triggered
+
+
+async def test_reasoner_max_parser_retries_zero_disables_retry():
+    """max_parser_retries=0 means one attempt, no retries — the malformed call
+    flows through to the degrade-to-observe path immediately."""
+    malformed = FakeToolCall(name="send_text", args={"_raw": "oops"})
+    llm = FakeLLM(responses=[malformed])
+    state = AgentState()
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="sys",
+        max_parser_retries=0,
+    )
+    decision = await r.reason_once()
+    assert decision.tool_call.name == "observe"
+    assert llm._idx == 1
+
+
+async def test_reasoner_retry_prompt_includes_raw_args():
+    """For the LLM to self-correct it has to see what it broke. The retry
+    prompt must reference the malformed raw args; otherwise a small local
+    model just re-emits the same garbage."""
+    malformed = FakeToolCall(name="send_text", args={"_raw": "ZZ_UNIQUE_MARKER"})
+    valid = FakeToolCall(name="observe", args={})
+
+    captured: list[list[dict]] = []
+
+    class CapturingLLM:
+        def __init__(self) -> None:
+            self._idx = 0
+
+        async def stream(self, *, messages, tools):
+            captured.append(list(messages))
+            if self._idx == 0:
+                self._idx += 1
+                yield {"type": "tool_use", "name": malformed.name, "input": dict(malformed.args)}
+                return
+            self._idx += 1
+            yield {"type": "tool_use", "name": valid.name, "input": dict(valid.args)}
+
+    state = AgentState()
+    r = Reasoner(llm=CapturingLLM(), state=state, build_payload=stub_payload, system_prompt="sys")
+    await r.reason_once()
+    assert len(captured) == 2, f"expected 2 LLM calls, got {len(captured)}"
+    retry_messages = captured[1]
+    # Second call's messages must mention the malformed raw args somewhere.
+    joined = "".join(str(m.get("content", "")) for m in retry_messages)
+    assert "ZZ_UNIQUE_MARKER" in joined, (
+        f"retry prompt must surface the malformed args; got: {joined!r}"
+    )
+
+
+async def test_reasoner_cancellable_retries_malformed_args():
+    """Retry also applies to the cancellable path so real-world usage (where
+    reason_loop calls reason_once_cancellable, not reason_once) benefits too."""
+    malformed = FakeToolCall(name="send_text", args={"_raw": '{"text": "ls'})
+    valid = FakeToolCall(name="send_text", args={"text": "ls"})
+    llm = FakeLLM(responses=[malformed, valid])
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    # Simulate post-settling state (the real reason_loop clears interrupt
+    # via wait_for_settling before calling reason_once_cancellable).
+    state.interrupt.clear()
+    r = Reasoner(llm=llm, state=state, build_payload=stub_payload, system_prompt="sys")
+    decision = await r.reason_once_cancellable()
+    assert decision is not None
+    assert decision.tool_call.name == "send_text"
+    assert decision.tool_call.args == {"text": "ls"}
+
+
+async def test_reasoner_cancellable_interrupt_during_retry_returns_none():
+    """If an interrupt lands between retry attempts, the cancellable path must
+    abandon the retry loop and return None (so the outer loop re-reasons with
+    fresh observation, not pile more LLM calls on stale state)."""
+    # First attempt is malformed (delay_s buys us time to fire interrupt);
+    # we never reach the second response because interrupt fires first.
+    malformed = FakeToolCall(name="send_text", args={"_raw": "oops"})
+    valid = FakeToolCall(name="send_text", args={"text": "ls"})
+    llm = FakeLLM(responses=[malformed, valid], delay_s=0.2)
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    state.interrupt.clear()  # post-settling state; see note on the happy-path test above
+    reasoning_epoch_before = state.epoch
+    r = Reasoner(llm=llm, state=state, build_payload=stub_payload, system_prompt="sys")
+
+    async def interrupt_mid_retry():
+        # Let attempt-1 start streaming, then fire an interrupt before it
+        # finishes the malformed response.
+        await asyncio.sleep(0.05)
+        state.push(Event(ts=1, tier=Tier.HIGH, kind=Kind.CMD_CHANGE, payload={}))
+
+    async with asyncio.TaskGroup() as tg:
+        interrupt_task = tg.create_task(interrupt_mid_retry())
+        result_task = tg.create_task(r.reason_once_cancellable())
+        await interrupt_task
+    result = result_task.result()
+    assert result is None
+    # State moved forward because interrupt landed during the cycle.
+    assert state.epoch > reasoning_epoch_before
+
+
 async def test_reason_once_cancellable_prefers_consume_when_both_done(monkeypatch):
     """If both consume and watch appear in asyncio.wait's done set (scheduler
     race), consume's Decision must win over returning None."""

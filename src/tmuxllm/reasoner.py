@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 from collections.abc import Awaitable, Callable
@@ -27,11 +28,22 @@ class Reasoner:
     build_payload: Callable[[], Awaitable[dict]]
     system_prompt: str
     settling_window_s: float = 0.3
+    # Small local models (via OpenAI-dialect providers) intermittently stream
+    # unparseable JSON for tool arguments. The LiteLLM adapter falls back to
+    # {"_raw": <bytes>}; this knob controls how many re-asks we make before
+    # degrading to `observe` (design §8 known risk #4). Default 1 = 2 total
+    # attempts — enough to let a model self-correct once without blowing up
+    # latency on reliable providers.
+    max_parser_retries: int = 1
 
     def __post_init__(self) -> None:
         if not isinstance(self.llm, LLMStream):
             raise TypeError(
                 f"llm must implement the LLMStream protocol, got {type(self.llm).__name__}"
+            )
+        if self.max_parser_retries < 0:
+            raise ValueError(
+                f"max_parser_retries must be >= 0, got {self.max_parser_retries}"
             )
 
     def _resolve_tool(self, chunk: dict, current: ToolCall | None) -> ToolCall | None:
@@ -46,20 +58,83 @@ class Reasoner:
             )
         return ToolCall(name=name, args=chunk["input"])
 
+    def _is_malformed(self, tc: ToolCall) -> bool:
+        """True if the tool's args couldn't be JSON-parsed upstream.
+
+        llm.py's LiteLLM adapter emits {"_raw": <unparsed>} when the streamed
+        arguments fail json.loads — typical with small local models.
+        """
+        return "_raw" in tc.args
+
+    def _retry_messages(self, tc: ToolCall) -> list[dict]:
+        """Messages appended to the history for a parser retry.
+
+        The LLM needs to see both that it just malformed a call AND the raw
+        bytes, otherwise it tends to re-emit the same garbage.
+        """
+        raw = tc.args.get("_raw", "")
+        raw_preview = raw if isinstance(raw, str) else repr(raw)
+        if len(raw_preview) > 500:
+            raw_preview = raw_preview[:500] + "…"
+        return [
+            {
+                "role": "assistant",
+                "content": (
+                    f"[tried to call {tc.name} but emitted malformed JSON arguments: "
+                    f"{raw_preview!r}]"
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Your previous tool call had malformed JSON arguments. Emit the "
+                    "tool call again with valid, parseable JSON matching the tool's "
+                    "input_schema. Do not repeat the malformed text."
+                ),
+            },
+        ]
+
+    def _finalize(self, tc: ToolCall | None) -> ToolCall:
+        """Turn the raw stream outcome into a safe, dispatchable ToolCall."""
+        if tc is None:
+            return ToolCall(name="observe", args={"note": "no tool selected"})
+        if not self._is_malformed(tc):
+            return tc
+        raw_preview = str(tc.args.get("_raw", ""))[:200]
+        return ToolCall(
+            name="observe",
+            args={
+                "note": (
+                    f"malformed tool call after {self.max_parser_retries + 1} "
+                    f"attempts: {raw_preview!r}"
+                ),
+            },
+        )
+
+    async def _consume_stream(self, messages: list[dict]) -> ToolCall | None:
+        """Run one LLM streaming call and return the resolved ToolCall (or None)."""
+        tool_call: ToolCall | None = None
+        async for chunk in self.llm.stream(messages=messages, tools=TOOL_SCHEMAS):
+            tool_call = self._resolve_tool(chunk, tool_call)
+        return tool_call
+
     async def reason_once(self) -> Decision:
         """Single reasoning cycle without mid-stream cancellation."""
         reasoning_epoch = self.state.epoch
         obs = await self.build_payload()
-        messages = [
+        messages: list[dict] = [
             {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": json.dumps(obs)},
         ]
         tool_call: ToolCall | None = None
-        async for chunk in self.llm.stream(messages=messages, tools=TOOL_SCHEMAS):
-            tool_call = self._resolve_tool(chunk, tool_call)
-        if tool_call is None:
-            tool_call = ToolCall(name="observe", args={"note": "no tool selected"})
-        return Decision(tool_call=tool_call, reasoning_epoch=reasoning_epoch)
+        for attempt in range(self.max_parser_retries + 1):
+            tool_call = await self._consume_stream(messages)
+            if tool_call is None or not self._is_malformed(tool_call):
+                break
+            if attempt == self.max_parser_retries:
+                break
+            messages = messages + self._retry_messages(tool_call)
+        return Decision(tool_call=self._finalize(tool_call), reasoning_epoch=reasoning_epoch)
 
     async def reason_once_cancellable(self) -> Decision | None:
         """Reason with mid-stream abort: if a HIGH event lands after this cycle
@@ -68,20 +143,15 @@ class Reasoner:
 
         Uses a concurrent watcher task so cancellation propagates into long
         awaits inside the LLM stream (e.g. the HTTP read), not just chunk
-        boundaries.
+        boundaries. The parser-retry loop races the same watcher across
+        attempts so an interrupt during retry abandons the whole cycle.
         """
         reasoning_epoch = self.state.epoch
         obs = await self.build_payload()
-        messages = [
+        messages: list[dict] = [
             {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": json.dumps(obs)},
         ]
-        tool_call: ToolCall | None = None
-
-        async def consume() -> None:
-            nonlocal tool_call
-            async for chunk in self.llm.stream(messages=messages, tools=TOOL_SCHEMAS):
-                tool_call = self._resolve_tool(chunk, tool_call)
 
         async def watch_interrupt() -> None:
             """Return when a HIGH event lands for a newer epoch.
@@ -94,32 +164,49 @@ class Reasoner:
                 return
             await self.state.interrupt.wait()
 
-        consume_task = asyncio.create_task(consume())
         watch_task = asyncio.create_task(watch_interrupt())
+        try:
+            tool_call: ToolCall | None = None
+            for attempt in range(self.max_parser_retries + 1):
+                # Short-circuit: if the watcher has already fired (interrupt
+                # arrived between attempts, or was stale before we started),
+                # don't spend another LLM round-trip on doomed work.
+                if watch_task.done():
+                    return None
 
-        done, pending = await asyncio.wait(
-            [consume_task, watch_task],
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+                consume_task = asyncio.create_task(self._consume_stream(messages))
+                done, _pending = await asyncio.wait(
+                    [consume_task, watch_task],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
 
-        # Tear down whichever task is still running.
-        for t in pending:
-            t.cancel()
-            try:
-                await t
-            except asyncio.CancelledError:
-                pass
+                # Priority: if consume completed (normally or with error), use
+                # it — even if watch also landed in the same scheduling tick.
+                if consume_task not in done:
+                    consume_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await consume_task
+                    return None
 
-        # Priority: if consume completed (normally or with error), use it —
-        # even if watch also completed in the same scheduling tick. Otherwise
-        # only watch completed, which means we cancelled consume above.
-        if consume_task in done:
-            if exc := consume_task.exception():
-                raise exc
-            if tool_call is None:
-                tool_call = ToolCall(name="observe", args={"note": "no tool selected"})
-            return Decision(tool_call=tool_call, reasoning_epoch=reasoning_epoch)
-        return None
+                if exc := consume_task.exception():
+                    raise exc
+                tool_call = consume_task.result()
+
+                if tool_call is None or not self._is_malformed(tool_call):
+                    break
+                if attempt == self.max_parser_retries:
+                    break
+                messages = messages + self._retry_messages(tool_call)
+
+            return Decision(
+                tool_call=self._finalize(tool_call),
+                reasoning_epoch=reasoning_epoch,
+            )
+        finally:
+            if not watch_task.done():
+                watch_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watch_task
 
     async def reason_loop(
         self,
