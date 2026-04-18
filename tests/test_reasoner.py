@@ -706,6 +706,191 @@ async def test_reason_loop_pane_dead_arriving_during_settling_skips_llm_call():
     assert decisions[0].tool_call.args.get("exit_status") == "error"
 
 
+# --- Anthropic prompt-cache cut points (Phase 1) ---
+
+
+async def test_reasoner_without_prompt_caching_sends_single_string_user_content():
+    """Regression: with prompt_caching off (default), the user message is a
+    plain JSON-dumped string — the legacy shape all prior callers expect."""
+    captured: dict = {}
+
+    class CapturingLLM:
+        async def stream(self, *, messages, tools):
+            captured["messages"] = messages
+            yield {"type": "tool_use", "name": "observe", "input": {}}
+
+    async def payload() -> dict:
+        return {"goal": "g", "rolling_summary": "r", "recent_events": [],
+                "current_observation": {}, "action_history": []}
+
+    state = AgentState()
+    r = Reasoner(
+        llm=CapturingLLM(),
+        state=state,
+        build_payload=payload,
+        system_prompt="sys",
+        prompt_caching=False,
+    )
+    await r.reason_once()
+    user_msg = captured["messages"][1]
+    assert user_msg["role"] == "user"
+    assert isinstance(user_msg["content"], str)
+    # The whole payload (incl. goal) serialises in.
+    assert "\"goal\": \"g\"" in user_msg["content"]
+
+
+async def test_reasoner_with_prompt_caching_splits_user_content_with_marker():
+    """§6 design: cache cut at [SYSTEM][LAYER 3]. Stable portion (goal,
+    rolling_summary) carries `cache_control: ephemeral`; churning portion
+    (recent_events, current_observation, action_history) does not."""
+    import json as _json
+
+    captured: dict = {}
+
+    class CapturingLLM:
+        async def stream(self, *, messages, tools):
+            captured["messages"] = messages
+            yield {"type": "tool_use", "name": "observe", "input": {}}
+
+    obs = {
+        "goal": "install deps",
+        "rolling_summary": "prior work summary",
+        "recent_events": [{"kind": "prompt_ready"}],
+        "current_observation": {"epoch": 3, "visible": "$ "},
+        "action_history": [{"tool": "send_text"}],
+    }
+
+    async def payload() -> dict:
+        return obs
+
+    state = AgentState()
+    r = Reasoner(
+        llm=CapturingLLM(),
+        state=state,
+        build_payload=payload,
+        system_prompt="sys",
+        prompt_caching=True,
+    )
+    await r.reason_once()
+
+    messages = captured["messages"]
+    assert messages[0] == {"role": "system", "content": "sys"}
+    user_msg = messages[1]
+    assert user_msg["role"] == "user"
+    # Content is a list of two text blocks, not a single string.
+    assert isinstance(user_msg["content"], list)
+    assert len(user_msg["content"]) == 2
+    stable, churning = user_msg["content"]
+    # Marker is on the stable block.
+    assert stable["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in churning
+    # Both blocks are anthropic-native text blocks.
+    assert stable["type"] == "text"
+    assert churning["type"] == "text"
+    stable_data = _json.loads(stable["text"])
+    churning_data = _json.loads(churning["text"])
+    assert set(stable_data.keys()) == {"goal", "rolling_summary"}
+    assert stable_data["goal"] == "install deps"
+    assert stable_data["rolling_summary"] == "prior work summary"
+    assert set(churning_data.keys()) == {
+        "recent_events", "current_observation", "action_history",
+    }
+
+
+async def test_reasoner_prompt_caching_retry_leaves_marker_on_initial_stable():
+    """The parser-retry path appends assistant/user messages AFTER the initial
+    user message. The original cache_control marker must stay on the initial
+    stable block — it's still the only prefix we want cached."""
+    malformed = FakeToolCall(name="send_text", args={"_raw": "oops"})
+    valid = FakeToolCall(name="send_text", args={"text": "ls"})
+
+    captured_messages_per_call: list[list[dict]] = []
+
+    class CapturingLLM:
+        def __init__(self) -> None:
+            self._idx = 0
+
+        async def stream(self, *, messages, tools):
+            captured_messages_per_call.append(list(messages))
+            if self._idx == 0:
+                self._idx += 1
+                yield {"type": "tool_use", "name": malformed.name, "input": dict(malformed.args)}
+                return
+            self._idx += 1
+            yield {"type": "tool_use", "name": valid.name, "input": dict(valid.args)}
+
+    async def payload() -> dict:
+        return {
+            "goal": "g",
+            "rolling_summary": "r",
+            "recent_events": [],
+            "current_observation": {},
+            "action_history": [],
+        }
+
+    state = AgentState()
+    r = Reasoner(
+        llm=CapturingLLM(),
+        state=state,
+        build_payload=payload,
+        system_prompt="sys",
+        prompt_caching=True,
+    )
+    await r.reason_once()
+
+    # Second call: retry messages appended after the initial user block.
+    retry_messages = captured_messages_per_call[1]
+    # Initial user message (idx 1) still has the cache_control marker on
+    # its stable block.
+    initial_user = retry_messages[1]
+    assert isinstance(initial_user["content"], list)
+    assert initial_user["content"][0]["cache_control"] == {"type": "ephemeral"}
+    # Retry messages follow — plain role+content strings, no cache markers.
+    assert len(retry_messages) > 2
+    for msg in retry_messages[2:]:
+        assert isinstance(msg["content"], str)
+        assert "cache_control" not in msg
+
+
+async def test_reasoner_prompt_caching_keeps_json_parseable_per_block():
+    """Each text block must be independently JSON-parseable so a cache read
+    + churning-only re-parse is a valid LLM input. A client that happened to
+    strip the cache block (e.g. provider without prompt caching) should still
+    see well-formed JSON in the churning block alone."""
+    import json as _json
+
+    captured: dict = {}
+
+    class CapturingLLM:
+        async def stream(self, *, messages, tools):
+            captured["messages"] = messages
+            yield {"type": "tool_use", "name": "observe", "input": {}}
+
+    async def payload() -> dict:
+        return {
+            "goal": "g",
+            "rolling_summary": "r",
+            "recent_events": [{"kind": "prompt_ready"}],
+            "current_observation": {"epoch": 1},
+            "action_history": [],
+        }
+
+    state = AgentState()
+    r = Reasoner(
+        llm=CapturingLLM(),
+        state=state,
+        build_payload=payload,
+        system_prompt="sys",
+        prompt_caching=True,
+    )
+    await r.reason_once()
+
+    user_msg = captured["messages"][1]
+    # Each block independently JSON-parses.
+    for block in user_msg["content"]:
+        _json.loads(block["text"])  # must not raise
+
+
 async def test_reason_once_cancellable_prefers_consume_when_both_done(monkeypatch):
     """If both consume and watch appear in asyncio.wait's done set (scheduler
     race), consume's Decision must win over returning None."""

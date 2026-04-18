@@ -35,6 +35,14 @@ class Reasoner:
     # attempts — enough to let a model self-correct once without blowing up
     # latency on reliable providers.
     max_parser_retries: int = 1
+    # Enable the Anthropic-style prompt-cache cut point (design §6). With
+    # this on, the user message is split into a stable block (goal +
+    # rolling_summary, marked `cache_control: ephemeral`) and a churning
+    # block (recent_events + current_observation + action_history). The
+    # system prompt + stable block become the cacheable prefix; the
+    # churning block is re-processed every call. Off by default so
+    # non-Anthropic providers keep the simpler string-content shape.
+    prompt_caching: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.llm, LLMStream):
@@ -111,6 +119,49 @@ class Reasoner:
             },
         )
 
+    # Keys that belong to the cacheable prefix (design §6): goal and the
+    # rolling summary change slowly (goal never, rolling_summary only on
+    # eviction/Haiku compression). Everything else — recent events, current
+    # observation, action history — churns every call.
+    _CACHEABLE_KEYS: frozenset[str] = frozenset({"goal", "rolling_summary"})
+
+    def _build_messages(self, obs: dict) -> list[dict]:
+        """Turn a Rich-payload observation into the LiteLLM messages list.
+
+        Two shapes:
+
+        - `prompt_caching=False` (default): system + user-as-JSON-string.
+          Preserves the Phase-0 shape all non-Anthropic providers expect.
+
+        - `prompt_caching=True`: system + user with a *list* of content
+          blocks. First block holds the stable portion (cacheable via
+          Anthropic `cache_control: ephemeral`); second holds the churning
+          portion. Each block is independently JSON-parseable so the LLM
+          can reconstruct the full observation regardless of which part
+          came from cache.
+        """
+        if not self.prompt_caching:
+            return [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": json.dumps(obs)},
+            ]
+        stable = {k: obs[k] for k in self._CACHEABLE_KEYS if k in obs}
+        churning = {k: v for k, v in obs.items() if k not in self._CACHEABLE_KEYS}
+        return [
+            {"role": "system", "content": self.system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(stable),
+                        "cache_control": {"type": "ephemeral"},
+                    },
+                    {"type": "text", "text": json.dumps(churning)},
+                ],
+            },
+        ]
+
     async def _consume_stream(self, messages: list[dict]) -> ToolCall | None:
         """Run one LLM streaming call and return the resolved ToolCall (or None)."""
         tool_call: ToolCall | None = None
@@ -122,10 +173,7 @@ class Reasoner:
         """Single reasoning cycle without mid-stream cancellation."""
         reasoning_epoch = self.state.epoch
         obs = await self.build_payload()
-        messages: list[dict] = [
-            {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": json.dumps(obs)},
-        ]
+        messages: list[dict] = self._build_messages(obs)
         tool_call: ToolCall | None = None
         for attempt in range(self.max_parser_retries + 1):
             tool_call = await self._consume_stream(messages)
@@ -148,10 +196,7 @@ class Reasoner:
         """
         reasoning_epoch = self.state.epoch
         obs = await self.build_payload()
-        messages: list[dict] = [
-            {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": json.dumps(obs)},
-        ]
+        messages: list[dict] = self._build_messages(obs)
 
         async def watch_interrupt() -> None:
             """Return when a HIGH event lands for a newer epoch.

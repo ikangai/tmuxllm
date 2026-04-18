@@ -131,6 +131,7 @@ async def run_agent(cfg: AgentConfig) -> str:
         build_payload=payload,
         system_prompt=cfg.system_prompt,
         settling_window_s=profile.settling_window_ms / 1000,
+        prompt_caching=profile.prompt_caching,
     )
     executor = TmuxPaneExecutor(tmux=t, pane=cfg.pane, shell_pid=shell_pid)
     dispatcher = Dispatcher(state=state, executor=executor)
