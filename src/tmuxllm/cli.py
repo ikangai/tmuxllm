@@ -93,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
         tmux_socket = args.tmux_socket
     else:
         try:
-            tmux_socket, pane = _spawn_session(os.getcwd())
+            tmux_socket, pane = _spawn_session(str(Path.cwd()))
         except FileNotFoundError:
             print("tmux not found on PATH", file=sys.stderr)
             return 2
