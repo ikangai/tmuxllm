@@ -6,7 +6,71 @@ from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from .events import Event, Tier
+from .events import Event, Kind, Tier
+
+_WEIGHTS: dict[Kind, float] = {
+    Kind.ACTIVITY: 1.0,
+}
+_DEFAULT_WEIGHT: float = 1.0
+
+
+@dataclass
+class ShishiOdoshiBucket:
+    """Leaky bucket with a max-wait watchdog; see design doc §5 decision 11.
+
+    Drip weight into the bucket; it tips (returns True) when level reaches
+    capacity, or when any weight has been present continuously for max_wait_s.
+    Level decays at leak_rate units/second, so sustained low-rate drips
+    below the leak don't tip.
+    """
+
+    capacity: float = 10.0
+    leak_rate: float = 1.0
+    max_wait_s: float = 30.0
+    _level: float = 0.0
+    _first_nonempty_mono: float | None = None
+    _last_leak_mono: float | None = None
+
+    def drip(self, weight: float, now_mono: float) -> bool:
+        self._leak_to(now_mono)
+        was_empty = self._level <= 0.0
+        self._level += weight
+        if was_empty and self._level > 0.0:
+            self._first_nonempty_mono = now_mono
+        return self._check_tip(now_mono)
+
+    def poll(self, now_mono: float) -> bool:
+        self._leak_to(now_mono)
+        return self._check_tip(now_mono)
+
+    def _check_tip(self, now_mono: float) -> bool:
+        if self._level >= self.capacity:
+            self._drain(now_mono)
+            return True
+        if (
+            self._level > 0.0
+            and self._first_nonempty_mono is not None
+            and (now_mono - self._first_nonempty_mono) >= self.max_wait_s
+        ):
+            self._drain(now_mono)
+            return True
+        return False
+
+    def _leak_to(self, now_mono: float) -> None:
+        if self._last_leak_mono is None:
+            self._last_leak_mono = now_mono
+            return
+        dt = now_mono - self._last_leak_mono
+        if dt > 0 and self._level > 0:
+            self._level = max(0.0, self._level - self.leak_rate * dt)
+            if self._level <= 0.0:
+                self._first_nonempty_mono = None
+        self._last_leak_mono = now_mono
+
+    def _drain(self, now_mono: float) -> None:
+        self._level = 0.0
+        self._first_nonempty_mono = None
+        self._last_leak_mono = now_mono
 
 
 @dataclass
@@ -18,16 +82,37 @@ class AgentState:
     _log: deque[tuple[float, Event]] = field(default_factory=deque)
     epoch: int = 0
     interrupt: asyncio.Event = field(default_factory=asyncio.Event)
+    bucket: ShishiOdoshiBucket = field(default_factory=ShishiOdoshiBucket)
 
     def push(self, ev: Event) -> None:
         if ev.tier is Tier.NOISE:
             return
+        now_mono = time.monotonic()
         if len(self._log) >= self.max_events:
             self._log.popleft()
-        self._log.append((time.monotonic(), ev))
+        self._log.append((now_mono, ev))
         if ev.tier is Tier.HIGH:
-            self.epoch += 1
-            self.interrupt.set()
+            self._tip()
+            return
+        weight = _WEIGHTS.get(ev.kind, _DEFAULT_WEIGHT)
+        if self.bucket.drip(weight, now_mono):
+            self._tip()
+
+    def tick(self, now_mono: float | None = None) -> bool:
+        """Advance the bucket watchdog from the pipeline scan loop.
+
+        Returns True if the bucket tipped on this tick (rare but possible when
+        the max-wait watchdog fires without a new drip).
+        """
+        mono = time.monotonic() if now_mono is None else now_mono
+        if self.bucket.poll(mono):
+            self._tip()
+            return True
+        return False
+
+    def _tip(self) -> None:
+        self.epoch += 1
+        self.interrupt.set()
 
     def recent_events(self) -> list[Event]:
         return [ev for _push_mono, ev in self._log]

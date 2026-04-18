@@ -48,6 +48,7 @@ class PipelineRunner:
         async def scan_loop() -> None:
             while not self._stop.is_set():
                 await scanner.scan_once()
+                self.state.tick()  # max-wait watchdog for the low-tier bucket
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=0.1)
                 except TimeoutError:

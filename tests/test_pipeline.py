@@ -53,3 +53,30 @@ async def test_pipeline_stop_is_clean(short_tmp, tmux_server, pane_id):
     await runner.ready.wait()
     runner.stop()
     await asyncio.wait_for(task, timeout=2.0)
+
+
+async def test_scan_loop_drives_state_tick(short_tmp, tmux_server, pane_id):
+    """The 100ms scan loop must call state.tick() so the bucket's max-wait
+    watchdog can fire without depending on new drips."""
+
+    class SpyState(AgentState):
+        tick_calls: int = 0
+
+        def tick(self, now_mono: float | None = None) -> bool:
+            self.tick_calls += 1
+            return super().tick(now_mono)
+
+    t = TmuxClient(socket=tmux_server)
+    sock_path = short_tmp / "agent.sock"
+    await install_pane_hooks(t, pane_id, socket_path=str(sock_path))
+
+    state = SpyState()
+    runner = PipelineRunner(t, pane_id, state, socket_path=str(sock_path))
+    task = asyncio.create_task(runner.run())
+    await runner.ready.wait()
+    # Scan loop tick is 100ms — 350ms should yield ~3 calls.
+    await asyncio.sleep(0.35)
+    runner.stop()
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert state.tick_calls >= 2

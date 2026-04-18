@@ -37,6 +37,7 @@ An efficient, tmux-native observation loop that lets an LLM drive a CLI/shell th
 | 8 | Pane scope | (1) single-pane MVP, (2)-compatible internals | Start tight, pave the multi-pane path |
 | 9 | Retention + compaction | 3 layers, (x) deterministic + (z) Haiku fallback | Cheap default, semantic quality when needed |
 | 10 | Runtime topology + provider | (Q) embedded Python library, LiteLLM | Simplest single-process; multi-provider built-in |
+| 11 | Low-tier wake-up policy | Shishi-odoshi leaky bucket + max-wait drip | Coalesce subthreshold activity into one wake; guarantee eventual tip; drain stale pending |
 
 ---
 
@@ -59,22 +60,27 @@ Single Python process with five internal modules, one external dependency (a tmu
 ### Data flow (one cycle)
 
 ```
-tmux pane → Sensor → Classifier → Queue (log + slot + epoch++)
-                                     ↓
-                                  Reasoner (Rich payload from 3-layer retention)
-                                     ↓
-                                  LiteLLM → tool-call response
-                                     ↓
-                                  Dispatcher (epoch check → act on pane)
-                                     ↓
-                                  tmux pane → new events → next cycle
+tmux pane → Sensor → Classifier ──► HIGH ───────────────┐
+                          │                             │
+                          └─► LOW ─► Shishi-odoshi ─► TIP─► Queue (log + slot + epoch++)
+                                         bucket                    ↓
+                                    (leak + max-wait)         Reasoner (Rich payload from 3-layer retention)
+                                                                    ↓
+                                                              LiteLLM → tool-call response
+                                                                    ↓
+                                                              Dispatcher (epoch check → act on pane)
+                                                                    ↓
+                                                              tmux pane → new events → next cycle
 ```
+
+HIGH-tier events tip the bucket immediately (bypass). LOW-tier events drip weight into the bucket; the bucket tips when capacity is reached, when the max-wait watchdog fires, or is drained back toward zero by the background leak. NOISE is dropped before the bucket.
 
 ### Invariants
 
 - Every action carries the epoch it was reasoned on.
 - Event log is append-only; compaction condenses, never mutates.
 - HTTP abort is the only cancellation primitive needed.
+- A reasoner wake (epoch bump + interrupt) happens only on a **bucket tip**. HIGH-tier events are instant tips; LOW-tier events drip and tip under the bucket rules (§5). This is the single wake predicate.
 
 ---
 
@@ -108,12 +114,78 @@ Starting curated set: `Password:`, `[y/N]`, `(y/n)`, `(gdb)`, `>>>`, `error:`, `
 
 ### Classifier tier rules
 
-| Event | Tier |
-|---|---|
-| `cmd_change` / `prompt_ready` / `tool_started` / `mode_change` / `bell` / `pattern_match` | **high** (epoch++, interrupt) |
-| `alert-silence` | **high** (epoch++, interrupt, arms commit-gate settling) |
-| `alert-activity` alone | **low** (coalesce) |
-| activity > 10 Hz, cursor-only escapes, resizes | **noise** (drop) |
+| Event | Tier | Wake-up path |
+|---|---|---|
+| `cmd_change` / `prompt_ready` / `tool_started` / `mode_change` / `bell` / `pattern_match` | **high** | instant tip (epoch++, interrupt) |
+| `alert-silence` | **high** | instant tip, also arms commit-gate settling |
+| `alert-activity` alone | **low** | drip into Shishi-odoshi bucket (see below) |
+| activity > 10 Hz, cursor-only escapes, resizes | **noise** | drop before bucket |
+
+### Shishi-odoshi bucket (low-tier coalescer)
+
+Named after the Japanese bamboo water fountain (鹿威し, "deer scarer"): water drips in, accumulates, the tube tips with a sharp *clack* at threshold, drains, and resets. This matches how a human watches a terminal — individual small changes don't warrant attention; accumulated change does.
+
+Without the bucket, a steady dribble of `alert-activity` events (sub-10 Hz, above the noise floor) never wakes the Reasoner: the current rule coalesces them silently. That is wrong when the changes are collectively meaningful. The bucket fixes it by accumulating weight across LOW-tier drips and tipping when any of three conditions hold.
+
+**Algorithm (per-bucket state: `level: float`, `first_nonempty_mono: float | None`):**
+
+```python
+def drip(weight, now_mono):
+    leak(now_mono)                                # passive drain since last touch
+    was_empty = (level <= 0)
+    level += weight
+    if was_empty and level > 0:
+        first_nonempty_mono = now_mono
+    return check_tip(now_mono)
+
+def poll(now_mono):                               # called on the 100ms scan tick
+    leak(now_mono)
+    return check_tip(now_mono)
+
+def check_tip(now_mono):
+    if level >= capacity:               return tip(now_mono)         # (1) threshold
+    if level > 0 and (now_mono - first_nonempty_mono) >= max_wait_s:
+                                        return tip(now_mono)         # (2) watchdog
+    return False
+
+def leak(now_mono):
+    dt = now_mono - last_leak_mono
+    level = max(0.0, level - leak_rate * dt)
+    if level <= 0: first_nonempty_mono = None
+    last_leak_mono = now_mono
+
+def tip(now_mono):
+    level = 0.0; first_nonempty_mono = None; last_leak_mono = now_mono
+    return True
+```
+
+**Tip conditions (any one fires):**
+
+1. **Threshold.** `level ≥ capacity` — a burst of weight.
+2. **Max-wait watchdog.** Level has been non-zero continuously for ≥ `max_wait_s`, even if still sub-threshold. Prevents starvation under perpetual low-grade dribble.
+3. *(not a tip condition, but included for completeness)* **Background leak.** Drains at `leak_rate` units/s. Sustained activity where leak ≥ fill rate produces no tip — exactly the "ignore the idle pane" case.
+
+**Parameters and Phase-0 defaults:**
+
+| Param | Default | Rationale |
+|---|---|---|
+| `capacity` | `10.0` | ~10 weight-1 drips → tip. A 5 Hz burst tips in ~2.5s (net +4/s). |
+| `leak_rate` | `1.0` /s | Sustained ≤1 Hz activity stays near level 0 (idle pane tolerance). |
+| `activity_weight` | `1.0` | Uniform weight for `alert-activity` events. |
+| `max_wait_s` | `30.0` | Upper bound on "we have some pending weight, still haven't tipped." |
+
+Weights are a table, not a constant — later we can add `pattern_match_soft`, `small_output_diff`, etc. with different weights. Phase-0 ships with one entry.
+
+Bucket parameters are overridable per capability profile (see §7). A slow local model profile might raise `capacity` or `max_wait_s` to reduce wake frequency.
+
+**Integration points:**
+
+- The bucket lives inside `AgentState` (one per pane, same as `epoch` / `interrupt`).
+- `AgentState.push(event)`:
+  - HIGH tier → epoch++, interrupt.set(), append (instant tip, bypasses bucket).
+  - LOW tier → append, call `bucket.drip(weight, now_mono)`; if it tips, epoch++, interrupt.set().
+  - NOISE → drop.
+- The pipeline's existing 100ms scan loop calls `state.tick(now_mono)`, which runs `bucket.poll(now_mono)`; if it tips, epoch++, interrupt.set(). This is how the max-wait watchdog fires without a new drip.
 
 ### Queue internals
 
@@ -121,7 +193,8 @@ Starting curated set: `Password:`, `[y/N]`, `(y/n)`, `(gdb)`, `>>>`, `error:`, `
 event_log: Deque[Event]          # ring buffer, bounded (layer-2 retention)
 rolling_summary: str             # layer-3, maintained by background compactor
 interrupt_flag: asyncio.Event
-epoch: int                       # monotonic, ++ on every high-priority event
+epoch: int                       # monotonic, ++ on every bucket tip
+bucket: ShishiOdoshiBucket       # low-tier coalescer; see §5 above
 ```
 
 The "latest-state slot" is a **logical reference**, not a stored object — "next reasoning window = (last_reasoned_epoch, current_epoch]". The Reasoner materializes the Rich payload at call-start from event log + fresh `capture-pane` + process info + rolling summary. Pre-building on every event would waste work under bursts.
@@ -312,3 +385,9 @@ Multi-agent coordinator; session persistence/resume; hook-script message bus (R)
 ## 9. Next step
 
 Ready to set up for implementation. See §8 "recommended build order" as the execution sequence.
+
+---
+
+## Changelog
+
+- **2026-04-18** — Added decision 11 (low-tier wake-up policy: Shishi-odoshi leaky bucket + max-wait). Inline edits to §3 decision log, §4 data flow + invariants, §5 classifier tier table, §5 new "Shishi-odoshi bucket" subsection, §5 queue internals. Rationale: the prior "`alert-activity` alone → coalesce (low)" rule silently dropped wake-ups for subthreshold streams of meaningful change. The bucket gives that coalescence explicit, tunable semantics with a starvation guarantee.

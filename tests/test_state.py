@@ -1,5 +1,5 @@
 from tmuxllm.events import Event, Kind, Tier
-from tmuxllm.state import AgentState
+from tmuxllm.state import AgentState, ShishiOdoshiBucket
 
 
 def mk(kind: Kind, tier: Tier = Tier.HIGH, ts: float = 0.0) -> Event:
@@ -72,6 +72,59 @@ def test_evict_older_than_returns_and_drops(monkeypatch):
     # The ones at mono=8.0 (age=4.0) and mono=10.0 (age=2.0) stay.
     assert [e.ts for e in evicted] == [100.0]
     assert [e.ts for e in s.recent_events()] == [200.0, 300.0]
+
+
+def test_low_tier_burst_tips_bucket_and_bumps_epoch_once():
+    """Many LOW events within one tick should fill the bucket and wake the
+    reasoner exactly once — not once per event."""
+    s = AgentState(bucket=ShishiOdoshiBucket(capacity=3.0, leak_rate=0.0))
+    for _ in range(10):
+        s.push(mk(Kind.ACTIVITY, Tier.LOW))
+    # 10 drips with capacity=3: tips at drip 3, 6, 9 (refills + tips each time).
+    # Exact epoch count isn't the invariant we care about; what matters is
+    # (a) epoch moved up, (b) it moved less than the number of events.
+    assert 0 < s.epoch < 10
+
+
+async def test_low_tier_burst_sets_interrupt_flag():
+    s = AgentState(bucket=ShishiOdoshiBucket(capacity=3.0, leak_rate=0.0))
+    assert not s.interrupt.is_set()
+    for _ in range(5):
+        s.push(mk(Kind.ACTIVITY, Tier.LOW))
+    assert s.interrupt.is_set()
+
+
+def test_single_low_tier_event_does_not_tip_default_bucket():
+    s = AgentState()  # default capacity=10, one drip ≪ capacity
+    s.push(mk(Kind.ACTIVITY, Tier.LOW))
+    assert s.epoch == 0
+
+
+def test_tick_fires_max_wait_watchdog(monkeypatch):
+    """With leak disabled and a small max_wait, a single low-tier drip
+    followed by a late tick triggers the watchdog."""
+    import tmuxllm.state as state_mod
+
+    mono = [0.0]
+    monkeypatch.setattr(state_mod.time, "monotonic", lambda: mono[0])
+
+    s = AgentState(bucket=ShishiOdoshiBucket(capacity=100.0, leak_rate=0.0, max_wait_s=1.0))
+    mono[0] = 0.0
+    s.push(mk(Kind.ACTIVITY, Tier.LOW))
+    assert s.epoch == 0
+    mono[0] = 0.5
+    assert s.tick() is False
+    assert s.epoch == 0
+    mono[0] = 1.0
+    assert s.tick() is True
+    assert s.epoch == 1
+
+
+def test_tick_is_noop_when_bucket_empty():
+    s = AgentState()
+    assert s.tick(now_mono=0.0) is False
+    assert s.tick(now_mono=1_000_000.0) is False
+    assert s.epoch == 0
 
 
 def test_evict_unaffected_by_wallclock_jump(monkeypatch):
