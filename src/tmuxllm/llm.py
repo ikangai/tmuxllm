@@ -28,6 +28,36 @@ class ToolCall:
         self.args = MappingProxyType(dict(self.args))
 
 
+def _to_openai_tools(tools: list[dict]) -> list[dict]:
+    """Rewrite Anthropic-shaped tools (`input_schema`) into OpenAI function-call shape."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t.get("description", ""),
+                "parameters": t["input_schema"],
+            },
+        }
+        for t in tools
+    ]
+
+
+def _update_tool_state(
+    delta: Any, tool_name: str | None, tool_args_buf: str,
+) -> tuple[str | None, str]:
+    """Absorb a delta's tool_calls into accumulators and return the updated pair."""
+    for tc in getattr(delta, "tool_calls", None) or []:
+        fn = getattr(tc, "function", None)
+        if fn is None:
+            continue
+        if getattr(fn, "name", None):
+            tool_name = fn.name
+        if getattr(fn, "arguments", None):
+            tool_args_buf += fn.arguments
+    return tool_name, tool_args_buf
+
+
 @runtime_checkable
 class LLMStream(Protocol):
     """Duck-type contract: an object that streams dict chunks for a tool-use call."""
@@ -57,25 +87,11 @@ class LiteLLMClient:
         # to be configured (e.g., for tests that never actually call out).
         import litellm
 
-        # Anthropic dialect: pass tools as native shape (with `input_schema`).
-        # OpenAI dialect (OpenRouter/OpenAI/Ollama/LM Studio): rewrite to
-        # `{"type":"function","function":{name,description,parameters}}` —
-        # LiteLLM does not translate `input_schema` for these backends and
-        # would silently forward tools without argument schemas otherwise.
-        if self.tool_dialect == "openai":
-            wire_tools: list[dict] = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": t["name"],
-                        "description": t.get("description", ""),
-                        "parameters": t["input_schema"],
-                    },
-                }
-                for t in tools
-            ]
-        else:
-            wire_tools = tools
+        # Anthropic dialect: native shape (with `input_schema`). OpenAI dialect
+        # (OpenRouter/OpenAI/Ollama/LM Studio): rewrite — LiteLLM does not
+        # translate `input_schema` for these backends and would silently forward
+        # tools without argument schemas otherwise.
+        wire_tools = _to_openai_tools(tools) if self.tool_dialect == "openai" else tools
 
         kwargs: dict[str, Any] = {
             "model": self.model,
@@ -114,16 +130,7 @@ class LiteLLMClient:
                 text = getattr(delta, "content", None)
                 if text:
                     yield {"type": "text_delta", "text": text}
-
-                tool_calls = getattr(delta, "tool_calls", None) or []
-                for tc in tool_calls:
-                    fn = getattr(tc, "function", None)
-                    if fn is None:
-                        continue
-                    if getattr(fn, "name", None):
-                        tool_name = fn.name
-                    if getattr(fn, "arguments", None):
-                        tool_args_buf += fn.arguments
+                tool_name, tool_args_buf = _update_tool_state(delta, tool_name, tool_args_buf)
 
             if getattr(choice, "finish_reason", None) == "tool_calls" and tool_name is not None:
                 try:
