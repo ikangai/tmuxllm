@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 from .classifier import DEFAULT_PATTERNS, classify_tier
 from .events import Event, Kind
-from .sensor import HookListener, Poller, RegexScanner
+from .sensor import ActivityRateTracker, HookListener, Poller, RegexScanner
 from .state import AgentState
 from .tmux import TmuxClient
 
@@ -19,10 +19,15 @@ class PipelineRunner:
     socket_path: str
     ready: asyncio.Event = field(init=False, default_factory=asyncio.Event)
     _stop: asyncio.Event = field(init=False, default_factory=asyncio.Event)
+    _rate_tracker: ActivityRateTracker = field(init=False, default_factory=ActivityRateTracker)
 
     def _ingest_hook(self, msg: tuple[Kind, str]) -> None:
-        kind, _pane = msg
+        kind, pane = msg
         payload: dict = {}
+        if kind is Kind.ACTIVITY:
+            now_mono = time.monotonic()
+            self._rate_tracker.record(pane, now_mono)
+            payload["rate_hz"] = self._rate_tracker.rate_hz(pane, now_mono)
         tier = classify_tier(kind, payload)
         self.state.push(Event(ts=time.time(), tier=tier, kind=kind, payload=payload))
 

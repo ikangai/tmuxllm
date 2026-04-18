@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +17,32 @@ _KIND_MAP = {
     "silence": Kind.SILENCE,
     "bell": Kind.BELL,
 }
+
+
+class ActivityRateTracker:
+    """Per-pane sliding-window counter of ACTIVITY arrivals.
+
+    Design doc §5 marks `alert-activity > 10 Hz` as NOISE (dropped before the
+    bucket). That rule is enforced by the Classifier, which reads
+    `payload['rate_hz']`; this tracker computes that number. Window is
+    configurable; default 1.0s matches the Hz unit the rule is written in.
+    """
+
+    def __init__(self, window_s: float = 1.0):
+        self._window_s = window_s
+        self._timestamps: dict[str, deque[float]] = defaultdict(deque)
+
+    def record(self, pane: str, now_mono: float) -> None:
+        self._timestamps[pane].append(now_mono)
+
+    def rate_hz(self, pane: str, now_mono: float) -> int:
+        ts = self._timestamps.get(pane)
+        if not ts:
+            return 0
+        cutoff = now_mono - self._window_s
+        while ts and ts[0] < cutoff:
+            ts.popleft()
+        return len(ts)
 
 
 class HookListener:
