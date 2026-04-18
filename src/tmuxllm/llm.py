@@ -85,7 +85,7 @@ class LiteLLMClient:
         """Stream one completion, yielding `text_delta` and `tool_use` dicts."""
         # Import inside the method so importing this module doesn't require litellm
         # to be configured (e.g., for tests that never actually call out).
-        import litellm
+        import litellm  # noqa: PLC0415 — deliberately lazy
 
         # Anthropic dialect: native shape (with `input_schema`). OpenAI dialect
         # (OpenRouter/OpenAI/Ollama/LM Studio): rewrite — LiteLLM does not
