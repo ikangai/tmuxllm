@@ -168,6 +168,77 @@ async def test_poller_detects_cmd_change(tmux_server, pane_id):
 
 
 @pytest.mark.tmux
+async def test_poller_emits_alt_screen_change(tmux_server, pane_id):
+    """Entering the alternate-screen buffer is a semantically meaningful event
+    (TUI launched). Poller emits ALT_SCREEN_CHANGE as HIGH — like CMD_CHANGE,
+    the transition itself is a wake-worthy signal. The in-TUI ACTIVITY drips
+    still flow to the bucket; weight × leak × watchdog decides whether they
+    amount to 'something' over time."""
+    events: list = []
+    t = TmuxClient(socket=tmux_server)
+    shell_pid = await t.pane_pid(pane_id)
+    poller = Poller(
+        tmux=t,
+        pane=pane_id,
+        shell_pid=shell_pid,
+        interval_s=0.05,
+        on_event=events.append,
+    )
+    task = asyncio.create_task(poller.run())
+    # Let Poller capture the initial (alt-off) snapshot.
+    await asyncio.sleep(0.15)
+    await t.send_keys(pane_id, "tput smcup")
+    await t.send_enter(pane_id)
+    # Wait for the entry transition to propagate.
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while asyncio.get_running_loop().time() < deadline:  # noqa: ASYNC110
+        if any(ev.kind is Kind.ALT_SCREEN_CHANGE for ev in events):
+            break
+        await asyncio.sleep(0.02)
+
+    # Exit transition must also emit (alternate_on: True → False). Without it
+    # the LLM would miss the "TUI closed, back to shell" signal that closes
+    # the bracket the entry event opens.
+    await t.send_keys(pane_id, "tput rmcup")
+    await t.send_enter(pane_id)
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while asyncio.get_running_loop().time() < deadline:  # noqa: ASYNC110
+        alts = [ev for ev in events if ev.kind is Kind.ALT_SCREEN_CHANGE]
+        if len(alts) >= 2:
+            break
+        await asyncio.sleep(0.02)
+    poller.stop()
+    await asyncio.wait_for(task, timeout=2.0)
+
+    alts = [ev for ev in events if ev.kind is Kind.ALT_SCREEN_CHANGE]
+    assert len(alts) >= 2, f"expected enter+exit ALT_SCREEN_CHANGE, got {len(alts)}"
+    assert alts[0].payload.get("alternate_on") is True
+    assert alts[-1].payload.get("alternate_on") is False
+
+
+@pytest.mark.tmux
+async def test_poller_does_not_emit_alt_screen_change_on_initial_read(tmux_server, pane_id):
+    """The first snapshot has no prior state to compare against; emitting an
+    ALT_SCREEN_CHANGE on startup would produce a spurious wake every time the
+    pipeline spins up. Same invariant as CMD_CHANGE's first-snapshot suppression."""
+    events: list = []
+    t = TmuxClient(socket=tmux_server)
+    shell_pid = await t.pane_pid(pane_id)
+    poller = Poller(
+        tmux=t,
+        pane=pane_id,
+        shell_pid=shell_pid,
+        interval_s=0.02,
+        on_event=events.append,
+    )
+    task = asyncio.create_task(poller.run())
+    await asyncio.sleep(0.15)
+    poller.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+    assert not any(ev.kind is Kind.ALT_SCREEN_CHANGE for ev in events)
+
+
+@pytest.mark.tmux
 async def test_poller_ignores_failed_tpgid_reads(monkeypatch, tmux_server, pane_id):
     """When _read_tpgid returns -1 (ps hiccup) after a valid read, no event is emitted."""
     events: list = []
@@ -217,7 +288,7 @@ async def test_poller_emits_pane_dead_on_cmd_query_failure():
         async def pane_tty(self, pane: str) -> str:
             return "/dev/ttys999"
 
-        async def current_command(self, pane: str) -> str:
+        async def pane_flags(self, pane: str):
             raise TmuxError(("display-message",), exit_code=1, stderr="can't find pane")
 
     poller = Poller(
@@ -227,6 +298,7 @@ async def test_poller_emits_pane_dead_on_cmd_query_failure():
         on_event=events.append,
         interval_s=0.01,
     )
+
     # tpgid read would also fail for a non-existent tty; short-circuit it.
     async def _fake_tpgid(_tty: str) -> int:
         return -1
@@ -253,7 +325,7 @@ async def test_poller_emits_pane_dead_on_startup_failure():
         async def pane_tty(self, pane: str) -> str:
             raise TmuxError(("display-message",), exit_code=1, stderr="can't find pane")
 
-        async def current_command(self, pane: str) -> str:
+        async def pane_flags(self, pane: str):
             raise TmuxError(("display-message",), exit_code=1, stderr="can't find pane")
 
     poller = Poller(
@@ -278,7 +350,7 @@ async def test_poller_emits_pane_dead_exactly_once():
         async def pane_tty(self, pane: str) -> str:
             raise TmuxError(("display-message",), exit_code=1)
 
-        async def current_command(self, pane: str) -> str:
+        async def pane_flags(self, pane: str):
             raise TmuxError(("display-message",), exit_code=1)
 
     poller = Poller(
@@ -310,7 +382,12 @@ async def test_poller_emits_pane_dead_when_real_pane_killed(tmux_server, pane_id
     await asyncio.sleep(0.1)
     # Kill the only pane; the session dies with it.
     kill = await asyncio.create_subprocess_exec(
-        "tmux", "-L", tmux_server, "kill-pane", "-t", pane_id,
+        "tmux",
+        "-L",
+        tmux_server,
+        "kill-pane",
+        "-t",
+        pane_id,
     )
     await kill.wait()
     # Poller should exit on its own within a few intervals.

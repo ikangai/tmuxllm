@@ -62,6 +62,40 @@ async def test_run_raises_tmux_error_on_timeout(tmux_server, pane_id):
     assert ei.value.timeout_s == 0.000001
 
 
+async def test_pane_flags_returns_cmd_and_alt_off_for_fresh_shell(tmux_server, pane_id):
+    """Freshly spawned shell is not in alternate-screen; pane_flags reports
+    both the current command and alternate_on=False in one RPC."""
+    t = TmuxClient(socket=tmux_server)
+    flags = await t.pane_flags(pane_id)
+    assert flags.current_command  # some shell name
+    assert flags.alternate_on is False
+
+
+async def test_pane_flags_sees_alt_screen_toggle(tmux_server, pane_id):
+    """When the pane writes the alt-screen enter sequence (what top/vim/less
+    do on startup), pane_flags reports alternate_on=True."""
+    t = TmuxClient(socket=tmux_server)
+    # `tput smcup` emits the alternate-screen enter sequence; portable enough
+    # for our purposes since the fixture uses the user's default terminfo.
+    await t.send_keys(pane_id, "tput smcup")
+    await t.send_enter(pane_id)
+
+    async def alt_on():
+        f = await t.pane_flags(pane_id)
+        return f.alternate_on
+
+    await _poll_until(alt_on, timeout=2.0)
+
+    await t.send_keys(pane_id, "tput rmcup")
+    await t.send_enter(pane_id)
+
+    async def alt_off():
+        f = await t.pane_flags(pane_id)
+        return f.alternate_on is False
+
+    await _poll_until(alt_off, timeout=2.0)
+
+
 async def test_pane_log_is_created_with_private_mode(tmux_server, pane_id, tmp_path):
     """Pane logs contain every byte the pane emits — including any secrets
     that happen to echo — so the file must not be world-readable under a

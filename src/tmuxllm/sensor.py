@@ -111,6 +111,10 @@ class HookListener:
 class _Snapshot:
     cmd: str = ""
     tpgid: int = -1
+    # None = "not yet sampled"; distinguishes the initial tick from a real
+    # False→True transition so we don't emit a spurious ALT_SCREEN_CHANGE on
+    # first read (mirrors the `cmd` empty-string guard).
+    alternate_on: bool | None = None
 
 
 @dataclass
@@ -167,12 +171,14 @@ class Poller:
         while not self._stop.is_set():
             now = time.time()
             try:
-                cmd = await self.tmux.current_command(self.pane)
+                flags = await self.tmux.pane_flags(self.pane)
             except TmuxError:
                 # Any tmux query for a dead pane fails. Emit PANE_DEAD once
                 # and exit; the reasoner will synthesize a `done` decision.
                 self._emit_pane_dead()
                 return
+            cmd = flags.current_command
+            alt = flags.alternate_on
             tpgid = await self._read_tpgid(tty)
             if cmd != self._snap.cmd and self._snap.cmd:
                 self.on_event(
@@ -187,9 +193,23 @@ class Poller:
             if tpgid != -1 and tpgid != self._snap.tpgid and self._snap.tpgid != -1:
                 kind = Kind.PROMPT_READY if tpgid == self.shell_pid else Kind.TOOL_STARTED
                 self.on_event(Event(ts=now, tier=Tier.HIGH, kind=kind, payload={"tpgid": tpgid}))
+            # Alt-screen transition: only emit after we have a prior sample
+            # (first read == None). A flicker (smcup→rmcup inside one tick)
+            # is silently absorbed — bucket.drain() on the next HIGH event
+            # handles the pathological case.
+            if self._snap.alternate_on is not None and alt != self._snap.alternate_on:
+                self.on_event(
+                    Event(
+                        ts=now,
+                        tier=Tier.HIGH,
+                        kind=Kind.ALT_SCREEN_CHANGE,
+                        payload={"alternate_on": alt},
+                    )
+                )
             self._snap = _Snapshot(
                 cmd=cmd,
                 tpgid=tpgid if tpgid != -1 else self._snap.tpgid,
+                alternate_on=alt,
             )
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self.interval_s)

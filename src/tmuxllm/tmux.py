@@ -7,6 +7,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+@dataclass(frozen=True)
+class PaneFlags:
+    """Snapshot of pane-state fields the Sensor polls together.
+
+    Returned by TmuxClient.pane_flags. Extend (rather than adding parallel
+    methods) when new tmux format strings need to ride the same RPC.
+    """
+
+    current_command: str
+    alternate_on: bool
+
+
 class TmuxError(RuntimeError):
     """Raised when a tmux subprocess fails or times out."""
 
@@ -145,6 +157,30 @@ class TmuxClient:
         return (
             await self._run("display-message", "-p", "-t", pane, "#{pane_current_command}")
         ).strip()
+
+    async def pane_flags(self, pane: str) -> PaneFlags:
+        """Read multiple pane-state fields in a single display-message call.
+
+        Batches `pane_current_command` and `alternate_on` — both polled by the
+        Sensor on its 100ms tick — into one tmux RPC to halve subprocess cost
+        on the hot path. `|` separator is safe: tmux command names and the
+        binary `alternate_on` flag do not contain it.
+        """
+        raw = (
+            await self._run(
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                "#{pane_current_command}|#{alternate_on}",
+            )
+        ).strip()
+        # rsplit on the stable terminator: `alternate_on` is guaranteed "0" or
+        # "1" by tmux, so anchoring from the right stays correct even if a
+        # future tmux version lets command names contain `|` (they currently
+        # cannot, but this is a cheap defensive choice).
+        cmd, alt = raw.rsplit("|", 1)
+        return PaneFlags(current_command=cmd, alternate_on=alt == "1")
 
     async def pane_pid(self, pane: str) -> int:
         return int((await self._run("display-message", "-p", "-t", pane, "#{pane_pid}")).strip())

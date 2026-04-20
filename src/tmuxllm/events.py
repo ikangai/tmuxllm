@@ -17,6 +17,7 @@ class Kind(Enum):
     PROMPT_READY = "prompt_ready"  # tpgid == shell.pid
     TOOL_STARTED = "tool_started"  # tpgid != shell.pid
     MODE_CHANGE = "mode_change"  # tty mode (raw/cooked) changed
+    ALT_SCREEN_CHANGE = "alt_screen_change"  # pane entered/exited alternate-screen buffer
     PATTERN_MATCH = "pattern_match"  # curated regex hit
     PANE_DEAD = "pane_dead"  # pane closed
 

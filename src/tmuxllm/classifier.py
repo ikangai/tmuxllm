@@ -8,6 +8,7 @@ _HIGH = {
     Kind.PROMPT_READY,
     Kind.TOOL_STARTED,
     Kind.MODE_CHANGE,
+    Kind.ALT_SCREEN_CHANGE,
     Kind.BELL,
     Kind.PATTERN_MATCH,
     Kind.SILENCE,

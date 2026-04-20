@@ -46,6 +46,14 @@ def test_activity_no_rate_is_low():
     assert classify_tier(Kind.ACTIVITY, {}) is Tier.LOW
 
 
+def test_alt_screen_change_is_high():
+    """Entering/exiting a TUI is a semantically important event — HIGH so it
+    bumps the epoch immediately and the reasoner can observe the transition.
+    (The in-TUI ACTIVITY drips are NOT filtered — the bucket's leak rate and
+    max_wait watchdog decide what amounts to 'something' over time.)"""
+    assert classify_tier(Kind.ALT_SCREEN_CHANGE, {}) is Tier.HIGH
+
+
 def test_matcher_finds_password_prompt():
     from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
 

@@ -71,7 +71,12 @@ async def test_scan_loop_suppresses_tmux_error_after_pane_death(short_tmp, tmux_
 
     # Kill the pane (and its session).
     kill = await asyncio.create_subprocess_exec(
-        "tmux", "-L", tmux_server, "kill-pane", "-t", pane_id,
+        "tmux",
+        "-L",
+        tmux_server,
+        "kill-pane",
+        "-t",
+        pane_id,
     )
     await kill.wait()
 
