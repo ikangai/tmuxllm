@@ -64,6 +64,28 @@ def _default_session_log_path() -> Path:
     return base / f"session-{stamp}-{token}.jsonl"
 
 
+@dataclass(frozen=True)
+class AgentResult:
+    """Typed outcome of a `run_agent` call.
+
+    Subclasses nothing; `__str__` returns the legacy `"status: summary"`
+    line so older callers (e2e tests, CLI prints) keep working. Added
+    fields (`total_usage`, `decisions`) are what a delegating caller —
+    another LLM using tmuxllm as a tool, or the JSON CLI mode — actually
+    needs: proof that the loop did work (decisions > 0), cost (tokens),
+    and a structured status discriminator they can branch on without
+    parsing strings.
+    """
+
+    status: str  # "success" | "failure" | "error"
+    summary: str
+    total_usage: UsageStats
+    decisions: int
+
+    def __str__(self) -> str:
+        return f"{self.status}: {self.summary}"
+
+
 @dataclass
 class AgentConfig:
     pane: str
@@ -82,12 +104,14 @@ class AgentConfig:
     session_log_path: Path | None = None
 
 
-async def run_agent(cfg: AgentConfig) -> str:
+async def run_agent(cfg: AgentConfig) -> AgentResult:
     """Drive a tmux pane toward `cfg.goal` with an LLM agent loop.
 
-    Returns a string of the form "<status>: <summary>" where status is the
-    LLM-reported exit_status ("success" / "failure") or "error" on any
-    unexpected exit path.
+    Returns an `AgentResult` with the LLM-reported exit_status
+    ("success" / "failure") or "error" on any unexpected exit path,
+    plus the goal summary, cumulative token usage, and decision count.
+    `str(result)` yields the legacy "<status>: <summary>" line for
+    callers that only want the human-readable form.
     """
     profile = load_profile(resolve_profile(cfg.profile_path))
     t = TmuxClient(socket=cfg.tmux_socket)
@@ -159,8 +183,11 @@ async def run_agent(cfg: AgentConfig) -> str:
     # Default-error so an unexpected exit path reads as a failure rather than
     # a silent "success" in the return string.
     result: dict[str, str] = {"summary": "", "status": "error"}
+    decisions_count = 0
 
     async def handle(decision) -> None:
+        nonlocal decisions_count
+        decisions_count += 1
         # Record telemetry first — pure arithmetic, can't raise. User-supplied
         # on_decision hooks (display, logging) are arbitrary code; if one
         # raises, we must not lose the per-decision spend. The tokens were
@@ -197,7 +224,12 @@ async def run_agent(cfg: AgentConfig) -> str:
             session_logger.close()
             _emit_token_summary(state.total_usage)
 
-    return f"{result['status']}: {result['summary']}"
+    return AgentResult(
+        status=result["status"],
+        summary=result["summary"],
+        total_usage=state.total_usage,
+        decisions=decisions_count,
+    )
 
 
 def _emit_token_summary(total: UsageStats) -> None:

@@ -37,4 +37,4 @@ async def test_e2e_npm_happy(short_tmp, tmux_server, pane_id):
     )
 
     result = await asyncio.wait_for(run_agent(cfg), timeout=180)
-    assert "success" in result.lower(), f"expected success, got: {result!r}"
+    assert result.status == "success", f"expected success, got: {result!r}"

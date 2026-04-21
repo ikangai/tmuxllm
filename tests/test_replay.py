@@ -307,7 +307,7 @@ async def test_run_agent_writes_session_log(short_tmp, tmux_server, pane_id, mon
         session_log_path=log_path,
     )
     result = await run_agent(cfg)
-    assert "success" in result
+    assert result.status == "success"
 
     assert log_path.exists()
     records = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]

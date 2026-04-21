@@ -38,4 +38,4 @@ async def test_e2e_npm_broken(short_tmp, tmux_server, pane_id):
     )
 
     result = await asyncio.wait_for(run_agent(cfg), timeout=180)
-    assert "failure" in result.lower(), f"expected failure, got: {result!r}"
+    assert result.status == "failure", f"expected failure, got: {result!r}"

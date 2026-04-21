@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -55,22 +56,46 @@ def _leaf_exceptions(eg: BaseExceptionGroup) -> list[BaseException]:
     return out
 
 
-def _run_agent_exit_code(cfg: AgentConfig) -> int:
-    """Run the agent loop and translate termination into a process exit code."""
+def _run_agent_exit_code(cfg: AgentConfig, *, as_json: bool = False) -> int:
+    """Run the agent loop and translate termination into a process exit code.
+
+    When `as_json`, emit a single-line JSON object so another model or
+    script can parse the outcome (status, summary, tokens, decisions)
+    without string-matching. Process exit code:
+      - 0 on status="success"
+      - 1 on status="failure"/"error" (the LLM said failure, or the loop
+        crashed — either way the goal did not land)
+    """
     try:
         result = asyncio.run(run_agent(cfg))
     except KeyboardInterrupt:
-        print("interrupted", file=sys.stderr)
+        if as_json:
+            print(json.dumps({"status": "error", "summary": "interrupted"}))
+        else:
+            print("interrupted", file=sys.stderr)
         return 130
     except BaseExceptionGroup as eg:
         # asyncio.TaskGroup wraps real errors. Surface the leaf message(s)
         # cleanly rather than dumping a multi-frame traceback at the user.
-        for leaf in _leaf_exceptions(eg):
-            print(f"tmuxllm: {type(leaf).__name__}: {leaf}", file=sys.stderr)
+        messages = [f"{type(leaf).__name__}: {leaf}" for leaf in _leaf_exceptions(eg)]
+        if as_json:
+            print(json.dumps({"status": "error", "summary": "; ".join(messages)}))
+        else:
+            for m in messages:
+                print(f"tmuxllm: {m}", file=sys.stderr)
         return 1
+    if as_json:
+        print(json.dumps({
+            "status": result.status,
+            "summary": result.summary,
+            "decisions": result.decisions,
+            "tokens": result.total_usage.to_dict(),
+        }))
     else:
-        print(result)
-        return 0
+        print(str(result))
+    # Non-zero exit for non-success so shells / model tool-call wrappers
+    # that branch on exit code react naturally.
+    return 0 if result.status == "success" else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -120,6 +145,16 @@ def main(argv: list[str] | None = None) -> int:
         "--no-session-log",
         action="store_true",
         help="Disable the replay session log entirely (no file written).",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help=(
+            "Emit a single-line JSON object with status / summary / "
+            "tokens / decisions instead of the human-readable "
+            "'success: ...' line. For use when another model or script "
+            "is invoking tmuxllm as a tool."
+        ),
     )
     args = p.parse_args(argv)
 
@@ -178,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
         **cfg_kwargs,
     )
     try:
-        return _run_agent_exit_code(cfg)
+        return _run_agent_exit_code(cfg, as_json=args.json)
     finally:
         if owns_session and not args.keep:
             subprocess.run(

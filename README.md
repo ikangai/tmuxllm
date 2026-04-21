@@ -11,17 +11,65 @@ For the Phase-0 implementation plan, read
 [`docs/plans/2026-04-16-phase-0-mvp-implementation.md`](docs/plans/2026-04-16-phase-0-mvp-implementation.md).
 For day-to-day contribution guidelines, read [`CLAUDE.md`](CLAUDE.md).
 
-## Three ways to use this
+## How to use it
 
-| Mode | Command | Use when |
-| --- | --- | --- |
-| **Internal reasoner** | `tmuxllm <goal>` | You want tmuxllm's own LLM loop to drive the pane toward a natural-language goal. Requires a provider API key. |
-| **MCP server** | `tmuxllm-mcp` | You're using an MCP-speaking host (Claude Code, Cursor, Claude Desktop). The host's model calls `shell_*` tools; tmuxllm handles command completion, exit codes, and interactive-prompt detection. |
-| **CLI tool surface** | `tmuxllm-shell <sub>` | You're using a model or harness that only has shell access (Codex CLI, ChatGPT with a bash tool, your own scripts). Same feature set as the MCP mode; JSON on stdout, stateful sessions keyed by a tmux-socket id. |
+`tmuxllm` has its own reasoner — an asyncio loop + classifier + bucket +
+settling gates + LLM that drives a tmux pane toward a goal end-to-end.
+The *interesting* bit is that smart orchestration, not the shell
+primitives it's built from.
 
-The MCP and CLI modes share one positioning: the consuming model IS the
-reasoner, and tmuxllm is just the shell-driving tool surface. They don't
-need an API key.
+So the headline mode is **delegation**: another model (or a script, or
+a human) calls `tmuxllm` once per goal and gets a structured result
+back. Below that sits a primitives layer for the rare cases where the
+calling agent wants fine control — MCP and CLI flavours both available.
+
+### Delegation (the recommended mode)
+
+For humans:
+
+```sh
+tmuxllm "install deps and run npm test; summarise failures"
+# → success: installed 412 packages, 3 tests failing in src/foo.test.js
+```
+
+For other LLMs / scripts / CI, add `--json`:
+
+```sh
+tmuxllm --json "<goal>"
+# → {"status": "success", "summary": "...", "decisions": 14, "tokens": {...}}
+```
+
+Process exit code: 0 on `status=success`, 1 on `failure`/`error` — so
+tool-call wrappers and shell scripts can branch naturally.
+
+For **MCP-speaking hosts** (Claude Code, Cursor, Claude Desktop), install
+with the `mcp` extra and point the host at `tmuxllm-mcp`:
+
+```json
+{ "mcpServers": { "tmuxllm": { "command": "tmuxllm-mcp" } } }
+```
+
+The host sees a `run_task(goal, cwd?, profile?, timeout_s)` tool. Calling
+it runs the full delegation loop and returns the same structured result.
+
+Either way, the calling agent says "go do this shell task" and tmuxllm's
+reasoner — with its bucket, classifier, priority-pattern detection,
+settling gates, and prompt-cache — does the work. The caller spends its
+tokens on the outer goal, not on watching individual commands.
+
+### Primitives (advanced — when delegation is the wrong shape)
+
+Occasionally you want fine control: peek at a long-running server, drive
+a TUI, respond to a specific interactive prompt in your own flow. The
+MCP server exposes 8 lower-level tools alongside `run_task`:
+`shell_start`, `shell_run`, `shell_send_text`, `shell_send_key`,
+`shell_send_signal`, `shell_observe`, `shell_wait`, `shell_end`. Each
+maps to a subcommand of the `tmuxllm-shell` CLI for shell-only agents.
+
+These skip the internal reasoner — the calling agent makes every
+decision — and so bypass tmuxllm's bucket/classifier/priority
+intelligence. Prefer `run_task` / `tmuxllm --json` unless you have a
+concrete reason not to. See §Primitives below for details.
 
 ## Install & run
 
@@ -63,53 +111,74 @@ For local development, `pip install -e '.[dev]'` inside a venv works too.
 
 ### MCP server (`tmuxllm-mcp`)
 
+Install with the `mcp` extra:
+
 ```sh
 pipx install '.[mcp]'        # or: pip install -e '.[mcp]' in a venv
 ```
 
-Then point your MCP-speaking host at it. For Claude Code / Cursor / Claude
-Desktop, add to the host's MCP config:
+Then add to your host's MCP config:
 
 ```json
 { "mcpServers": { "tmuxllm": { "command": "tmuxllm-mcp" } } }
 ```
 
-The host will discover 8 tools: `shell_start`, `shell_run`, `shell_send_text`,
-`shell_send_key`, `shell_send_signal`, `shell_observe`, `shell_wait`,
-`shell_end`. A Claude Code skill at `.claude/skills/tmuxllm-shell/SKILL.md`
-documents when to reach for them.
+The host sees 9 tools. One is **`run_task`** — use this first. The rest
+are primitives (`shell_*`) documented below.
 
-### CLI tool surface (`tmuxllm-shell`)
+## Primitives
 
-Same capabilities as the MCP server, exposed as a regular CLI for models
-that only have shell access (or for humans in scripts):
+If `run_task` / `tmuxllm --json` is the wrong granularity — you want to
+peek at a running process, drive a TUI step by step, or orchestrate
+commands from code that already has its own reasoning — the primitives
+layer gives you direct control.
+
+### MCP shell_* tools
+
+Eight tools the MCP server exposes alongside `run_task`:
+
+| Tool | Purpose |
+| --- | --- |
+| `shell_start(cwd?)` | Open a persistent shell session. Returns `{session_id}`. |
+| `shell_run(session_id, command, timeout_s?, ...)` | Run a command, wait for completion, return `{stdout, exit_code, status, pending_patterns}`. |
+| `shell_send_text(session_id, text)` | Type literal text (no Enter). |
+| `shell_send_key(session_id, key)` | Press one named key: Enter, Escape, arrows, F1-F12, ... |
+| `shell_send_signal(session_id, sig)` | SIGINT / SIGTERM / SIGKILL to the foreground pgroup. |
+| `shell_observe(session_id)` | Read-only snapshot: scrollback, current command, is_idle, patterns. |
+| `shell_wait(session_id, ...)` | Block until the pane settles or timeout. |
+| `shell_end(session_id)` | Close the session. Idempotent. |
+
+`shell_run` returns one of three statuses: `settled` (done, exit_code
+valid), `timeout` (still running, stdout is output-so-far), or
+`pattern_prompt` (blocked on Password: / [y/N] — answer with
+`shell_send_text` + `shell_send_key("Enter")`). The Claude Code skill
+at `.claude/skills/tmuxllm-shell/SKILL.md` documents when to reach for
+each.
+
+### CLI (`tmuxllm-shell`)
+
+Same primitives, via a regular CLI for shell-only agents:
 
 ```sh
-$ tmuxllm-shell start
-{"session_id": "tmuxllm-cli-abc123def456"}
-
-$ tmuxllm-shell run tmuxllm-cli-abc123def456 "npm test" --timeout 60
+$ SID=$(tmuxllm-shell start | jq -r .session_id)
+$ tmuxllm-shell run $SID "npm test" --timeout 60
 {"stdout": "...", "exit_code": 1, "status": "settled", "pending_patterns": []}
-
-$ tmuxllm-shell observe tmuxllm-cli-abc123def456
-{"scrollback": "...", "current_command": "zsh", "is_idle": true, "pending_patterns": []}
-
-$ tmuxllm-shell end tmuxllm-cli-abc123def456
+$ tmuxllm-shell observe $SID
+{"scrollback": "...", "current_command": "zsh", "is_idle": true, ...}
+$ tmuxllm-shell end $SID
 {"ok": true}
 ```
 
-Each session is one dedicated tmux server; `session_id` *is* the socket name
-so subsequent CLI calls reconnect by it — no daemon, no state file. `list`
-enumerates live sessions; `attach` forwards to `tmux attach` for human
-debugging of a stuck session. Exit code 0 = ok, 1 = runtime error,
-2 = usage error; errors go to stderr, JSON to stdout.
+Sessions live in tmux (each `session_id` *is* a tmux socket name) so
+there's no daemon to manage. `list` enumerates live sessions; `attach`
+forwards to `tmux attach` for human debugging. Exit code 0 = ok,
+1 = runtime error, 2 = usage error; errors go to stderr, JSON to stdout.
 
-Status discriminator on `run`:
-- `settled` — command completed; `exit_code` is valid.
-- `timeout` — `--timeout` elapsed; `stdout` is output-so-far; the
-  command is still running (use `observe`, `send-signal`, or `wait`).
-- `pattern_prompt` — an interactive prompt (`Password:`, `[y/N]`) fired
-  during the wait; respond with `send-text` + `send-key Enter`.
+These primitives skip tmuxllm's internal reasoner — the bucket,
+classifier tiers, priority settling, prompt caching, parser retries —
+so the calling agent loses the intelligent orchestration that is the
+point of tmuxllm. Default to `run_task` / `tmuxllm --json`; drop to
+primitives only when delegation isn't the shape of the problem.
 
 ## Providers
 

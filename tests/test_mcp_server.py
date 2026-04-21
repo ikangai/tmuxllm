@@ -19,12 +19,18 @@ async def test_mcp_server_registers_expected_tools():
     """Every tool the SKILL.md documents must be registered on the FastMCP
     app — otherwise the skill will advertise capabilities the server doesn't
     actually provide and the host will surface ToolNotFound errors to the
-    user."""
+    user.
+
+    `run_task` is the delegation tool (one goal → tmuxllm's internal
+    reasoner does the work → summary back). The shell_* tools are
+    primitives for the rare cases where the calling agent wants fine
+    control instead."""
     from tmuxllm.mcp_server import mcp as mcp_app
 
     tools = await mcp_app.list_tools()
     names = {t.name for t in tools}
     assert names == {
+        "run_task",
         "shell_start",
         "shell_run",
         "shell_send_text",
