@@ -217,6 +217,40 @@ def test_tick_is_noop_when_bucket_empty():
     assert s.epoch == 0
 
 
+def test_initial_total_usage_is_zero():
+    """Running token total starts empty — zero-field UsageStats, not None,
+    so callers can sum into it unconditionally without a None-check."""
+    from tmuxllm.llm import UsageStats
+
+    s = AgentState()
+    assert s.total_usage == UsageStats()
+
+
+def test_add_usage_accumulates_across_calls():
+    """Each decision's usage feeds into the running total via add_usage."""
+    from tmuxllm.llm import UsageStats
+
+    s = AgentState()
+    s.add_usage(UsageStats(input_tokens=10, output_tokens=5))
+    s.add_usage(UsageStats(input_tokens=3, cache_read_tokens=100))
+    assert s.total_usage.input_tokens == 13
+    assert s.total_usage.output_tokens == 5
+    assert s.total_usage.cache_read_tokens == 100
+    assert s.total_usage.cache_creation_tokens == 0
+
+
+def test_add_usage_tolerates_none():
+    """Providers that don't report usage surface as None on Decision.usage —
+    add_usage(None) is a no-op so callers don't have to branch."""
+    from tmuxllm.llm import UsageStats
+
+    s = AgentState()
+    s.add_usage(None)
+    s.add_usage(UsageStats(input_tokens=7))
+    s.add_usage(None)
+    assert s.total_usage.input_tokens == 7
+
+
 def test_evict_unaffected_by_wallclock_jump(monkeypatch):
     """Wall-clock going backward (NTP resync) must NOT prevent eviction."""
     import tmuxllm.state as state_mod

@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from .events import Event, Kind, Tier
+from .llm import UsageStats
 
 # Per-kind bucket weights. Phase 0 has one LOW-tier kind (ACTIVITY); future
 # LOW kinds (e.g. pattern_match_soft) can be added here without touching the
@@ -104,6 +105,10 @@ class AgentState:
     # Errors from the callback are swallowed — telemetry must never crash
     # the primary observation loop.
     on_push: Callable[[Event], None] | None = None
+    # Running token-spend total across the session. Accumulated by
+    # `add_usage` on every decision whose Reasoner reported usage.
+    # Initial zero-field instance (not None) so callers sum unconditionally.
+    total_usage: UsageStats = field(default_factory=UsageStats)
 
     def push(self, ev: Event) -> None:
         if ev.tier is Tier.NOISE:
@@ -149,6 +154,17 @@ class AgentState:
         self.bucket.drain(now_mono)
         self.epoch += 1
         self.interrupt.set()
+
+    def add_usage(self, usage: UsageStats | None) -> None:
+        """Fold a per-decision usage sample into the session total.
+
+        None is accepted and no-ops — providers that don't report usage
+        surface as `Decision.usage=None` and we don't want to force every
+        caller to branch.
+        """
+        if usage is None:
+            return
+        self.total_usage = self.total_usage + usage
 
     def recent_events(self) -> list[Event]:
         return [ev for _push_mono, ev in self._log]

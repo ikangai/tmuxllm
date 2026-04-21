@@ -303,6 +303,277 @@ async def test_litellm_anthropic_dialect_is_default_and_preserves_shape(monkeypa
     assert captured["tools"] == native
 
 
+async def test_litellm_passes_include_usage_stream_option(monkeypatch):
+    """Usage must ride every stream: pass `stream_options={"include_usage": True}`
+    to acompletion so OpenAI-compat providers emit a final usage chunk.
+    Anthropic-native streaming returns usage unconditionally, but passing the
+    option is a silent no-op there — cheaper than branching on dialect."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient
+
+    captured: dict = {}
+
+    async def fake_acompletion(**kwargs):
+        captured.update(kwargs)
+
+        async def empty_gen():
+            if False:
+                yield None
+
+        return empty_gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="x")
+    async for _ in client.stream(messages=[], tools=[]):
+        pass
+
+    assert captured.get("stream_options") == {"include_usage": True}
+
+
+async def test_litellm_emits_usage_chunk_from_final_chunk(monkeypatch):
+    """When a streamed chunk carries a `usage` attribute (typical on the final
+    chunk), LiteLLMClient must emit a `{"type": "usage", "usage": UsageStats}`
+    dict so the Reasoner can attach token counts to its Decision."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient, UsageStats
+
+    class UsageObj:
+        input_tokens = 100
+        output_tokens = 50
+        cache_read_input_tokens = 40
+        cache_creation_input_tokens = 10
+
+    class Delta:
+        content = None
+        tool_calls = None
+
+    class Choice:
+        def __init__(self, finish_reason=None):
+            self.delta = Delta()
+            self.finish_reason = finish_reason
+
+    class Chunk:
+        def __init__(self, usage=None):
+            self.choices = [Choice()]
+            self.usage = usage
+
+    async def fake_acompletion(**kwargs):
+        async def gen():
+            yield Chunk(usage=None)
+            yield Chunk(usage=UsageObj())
+
+        return gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="anthropic/claude-opus-4-7")
+    usage_chunks = [
+        c
+        async for c in client.stream(messages=[], tools=[])
+        if c.get("type") == "usage"
+    ]
+    assert len(usage_chunks) == 1
+    u = usage_chunks[0]["usage"]
+    assert isinstance(u, UsageStats)
+    assert u.input_tokens == 100
+    assert u.output_tokens == 50
+    assert u.cache_read_tokens == 40
+    assert u.cache_creation_tokens == 10
+
+
+async def test_litellm_usage_from_openai_compat_prompt_tokens_details(monkeypatch):
+    """OpenAI-compat providers (OpenRouter / OpenAI) expose prompt caching as
+    `prompt_tokens_details.cached_tokens` rather than Anthropic's
+    `cache_read_input_tokens`. The LiteLLMClient → UsageStats pipeline must
+    map that through so the cache-hit metric works on the OpenAI path too,
+    not just Anthropic-native."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient, UsageStats
+
+    class PromptTokensDetails:
+        cached_tokens = 30
+
+    class UsageObj:
+        prompt_tokens = 200
+        completion_tokens = 75
+        prompt_tokens_details = PromptTokensDetails()
+
+    class Delta:
+        content = None
+        tool_calls = None
+
+    class Choice:
+        def __init__(self):
+            self.delta = Delta()
+            self.finish_reason = None
+
+    class Chunk:
+        def __init__(self, usage=None):
+            self.choices = [Choice()]
+            self.usage = usage
+
+    async def fake_acompletion(**kwargs):
+        async def gen():
+            yield Chunk(usage=UsageObj())
+
+        return gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="openrouter/openai/gpt-4o-mini", tool_dialect="openai")
+    usage_chunks = [
+        c
+        async for c in client.stream(messages=[], tools=[])
+        if c.get("type") == "usage"
+    ]
+    assert len(usage_chunks) == 1
+    u = usage_chunks[0]["usage"]
+    assert isinstance(u, UsageStats)
+    assert u.input_tokens == 200
+    assert u.output_tokens == 75
+    # The OpenAI-compat nested path populates cache_read_tokens.
+    assert u.cache_read_tokens == 30
+    assert u.cache_creation_tokens == 0
+
+
+async def test_litellm_emits_usage_chunk_per_chunk_that_carries_usage(monkeypatch):
+    """LiteLLM's Anthropic integration can attach usage to multiple chunks in
+    one stream (e.g. `message_start` carries initial input_tokens, then
+    `message_delta` carries the final running total). The LiteLLMClient must
+    yield a usage chunk per carrier chunk so the Reasoner, which takes the
+    LAST observed usage per stream call, sees the final cumulative value
+    rather than the first snapshot."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient
+
+    class UsageEarly:
+        input_tokens = 100
+        output_tokens = 0
+        cache_read_input_tokens = 0
+        cache_creation_input_tokens = 0
+
+    class UsageFinal:
+        input_tokens = 100
+        output_tokens = 50
+        cache_read_input_tokens = 0
+        cache_creation_input_tokens = 0
+
+    class Delta:
+        content = None
+        tool_calls = None
+
+    class Choice:
+        def __init__(self):
+            self.delta = Delta()
+            self.finish_reason = None
+
+    class Chunk:
+        def __init__(self, usage=None):
+            self.choices = [Choice()]
+            self.usage = usage
+
+    async def fake_acompletion(**kwargs):
+        async def gen():
+            yield Chunk(usage=UsageEarly())
+            yield Chunk(usage=UsageFinal())
+
+        return gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="anthropic/claude-opus-4-7")
+    usage_chunks = [
+        c
+        async for c in client.stream(messages=[], tools=[])
+        if c.get("type") == "usage"
+    ]
+    # Both carrier chunks surface — the Reasoner decides which wins.
+    assert [u["usage"].output_tokens for u in usage_chunks] == [0, 50]
+
+
+async def test_reasoner_takes_last_usage_when_stream_yields_multiple(monkeypatch):
+    """The "last wins within a single stream call" contract that
+    _consume_stream implements. Anthropic provides usage on message_start
+    (partial) and message_delta (final cumulative); picking the last is the
+    only correct choice. Regression guard against a future refactor to
+    "sum" semantics that would double-count the partial."""
+    from tmuxllm.llm import UsageStats
+    from tmuxllm.reasoner import Reasoner
+    from tmuxllm.state import AgentState
+
+    class MultiUsageLLM:
+        async def stream(self, *, messages, tools):
+            # Partial (as if from message_start).
+            yield {
+                "type": "usage",
+                "usage": UsageStats(input_tokens=100, output_tokens=0),
+            }
+            yield {"type": "tool_use", "name": "observe", "input": {}}
+            # Final cumulative (as if from message_delta).
+            yield {
+                "type": "usage",
+                "usage": UsageStats(input_tokens=100, output_tokens=50),
+            }
+
+    async def payload() -> dict:
+        return {"goal": "x"}
+
+    state = AgentState()
+    r = Reasoner(
+        llm=MultiUsageLLM(), state=state, build_payload=payload, system_prompt="sys",
+    )
+    decision = await r.reason_once()
+    assert decision.usage is not None
+    # Last wins — output_tokens=50, not 0+50=50 (sum would accidentally pass).
+    # Use input_tokens to distinguish: last wins = 100, sum = 200.
+    assert decision.usage.input_tokens == 100
+    assert decision.usage.output_tokens == 50
+
+
+async def test_litellm_no_usage_chunk_when_provider_omits_usage(monkeypatch):
+    """Providers that don't report usage (some local Ollama/LMStudio setups)
+    must not trigger a spurious zero-filled usage chunk — absence of data is
+    information. Only emit when the upstream chunk actually carries usage."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient
+
+    class Delta:
+        content = None
+        tool_calls = None
+
+    class Choice:
+        def __init__(self):
+            self.delta = Delta()
+            self.finish_reason = None
+
+    class Chunk:
+        def __init__(self):
+            self.choices = [Choice()]
+            # No `usage` attribute at all.
+
+    async def fake_acompletion(**kwargs):
+        async def gen():
+            yield Chunk()
+
+        return gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="ollama/qwen")
+    usage_chunks = [
+        c
+        async for c in client.stream(messages=[], tools=[])
+        if c.get("type") == "usage"
+    ]
+    assert usage_chunks == []
+
+
 async def test_litellm_passes_through_native_anthropic_chunks(monkeypatch):
     """If the upstream already yields Anthropic-native dict chunks (e.g. from
     a test stub), LiteLLMClient should pass them through unchanged."""

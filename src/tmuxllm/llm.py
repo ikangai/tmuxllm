@@ -10,6 +10,105 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
 
 
+def _coerce_int(obj: object, key: str) -> int:
+    """Read `key` from a dict or attribute-bearing object; treat missing/None as 0.
+
+    LiteLLM's usage payload is sometimes a dict, sometimes a pydantic-ish
+    object; missing fields come back as None on some providers rather than
+    being absent. Normalise both shapes here so callers don't branch.
+    """
+    if isinstance(obj, dict):
+        v = obj.get(key)
+    else:
+        v = getattr(obj, key, None)
+    if v is None:
+        return 0
+    return int(v)
+
+
+@dataclass(frozen=True)
+class UsageStats:
+    """Token counts for one LLM call (or aggregated across calls via __add__).
+
+    Fields collapse the Anthropic-native and OpenAI-compat shapes into a
+    single model:
+
+      - `input_tokens`  — uncached input billed (`prompt_tokens` on OpenAI-compat,
+        `input_tokens` on Anthropic native).
+      - `output_tokens` — generated output (`completion_tokens` / `output_tokens`).
+      - `cache_read_tokens` — prompt tokens served from prompt cache
+        (`cache_read_input_tokens` on Anthropic; `prompt_tokens_details.cached_tokens`
+        on OpenAI-compat). This is the metric that proves the Anthropic
+        prompt-cache cut point (35c2608) is actually hitting cache.
+      - `cache_creation_tokens` — tokens written to the cache on this call
+        (Anthropic only; OpenAI-compat has no analogue).
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
+
+    def __add__(self, other: object) -> UsageStats:
+        # Return NotImplemented for non-UsageStats so Python raises a clean
+        # TypeError instead of an AttributeError inside the body. Guards
+        # against accidental `stats + None` at call sites that don't go
+        # through `_merge_usage` (which handles None explicitly).
+        if not isinstance(other, UsageStats):
+            return NotImplemented
+        return UsageStats(
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
+            cache_creation_tokens=self.cache_creation_tokens + other.cache_creation_tokens,
+        )
+
+    def __bool__(self) -> bool:
+        """True iff any field is non-zero — lets callers skip no-op logging."""
+        return bool(
+            self.input_tokens
+            or self.output_tokens
+            or self.cache_read_tokens
+            or self.cache_creation_tokens,
+        )
+
+    def to_dict(self) -> dict[str, int]:
+        """Schema for the SessionLogger replay record; keys are load-bearing."""
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_creation_tokens": self.cache_creation_tokens,
+        }
+
+    @classmethod
+    def from_usage_obj(cls, usage: object) -> UsageStats:
+        """Build from a LiteLLM usage payload (dict OR pydantic-ish object).
+
+        Tolerates the two shapes LiteLLM emits and coerces None → 0.
+        Prefers Anthropic-native field names; falls back to OpenAI-compat.
+        """
+        input_toks = _coerce_int(usage, "input_tokens") or _coerce_int(usage, "prompt_tokens")
+        output_toks = (
+            _coerce_int(usage, "output_tokens") or _coerce_int(usage, "completion_tokens")
+        )
+        cache_read = _coerce_int(usage, "cache_read_input_tokens")
+        if not cache_read:
+            details = (
+                usage.get("prompt_tokens_details") if isinstance(usage, dict)
+                else getattr(usage, "prompt_tokens_details", None)
+            )
+            if details is not None:
+                cache_read = _coerce_int(details, "cached_tokens")
+        cache_create = _coerce_int(usage, "cache_creation_input_tokens")
+        return cls(
+            input_tokens=input_toks,
+            output_tokens=output_toks,
+            cache_read_tokens=cache_read,
+            cache_creation_tokens=cache_create,
+        )
+
+
 @dataclass
 class ToolCall:
     """A tool invocation produced by the LLM.
@@ -98,6 +197,11 @@ class LiteLLMClient:
             "messages": messages,
             "tools": wire_tools,
             "stream": True,
+            # OpenAI-compat providers (OpenRouter, Ollama, LM Studio) omit
+            # usage from streamed responses by default — opt in explicitly
+            # so token-spend telemetry works. Anthropic-native streaming
+            # always emits usage; the option is a silent no-op there.
+            "stream_options": {"include_usage": True},
             "api_base": self.api_base,
             "api_key": self.api_key,
         }
@@ -119,6 +223,14 @@ class LiteLLMClient:
             if isinstance(chunk, dict):
                 yield chunk
                 continue
+
+            # Usage typically rides the final chunk (OpenAI-compat emits a
+            # terminal chunk with empty choices + populated `usage`; Anthropic
+            # attaches it to the message_delta). Yield any observed usage as
+            # a dedicated chunk so the Reasoner can aggregate per cycle.
+            usage_obj = getattr(chunk, "usage", None)
+            if usage_obj is not None:
+                yield {"type": "usage", "usage": UsageStats.from_usage_obj(usage_obj)}
 
             choices = getattr(chunk, "choices", None)
             if not choices:

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from .gates import wait_for_settling
-from .llm import LLMStream, ToolCall
+from .llm import LLMStream, ToolCall, UsageStats
 from .state import AgentState
 from .tools import TOOL_SCHEMAS
 
@@ -20,6 +20,10 @@ _VALID_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOL_SCHEMAS)
 class Decision:
     tool_call: ToolCall
     reasoning_epoch: int
+    # Token usage for this decision (summed across parser retries). None when
+    # the provider didn't report usage — distinguishable from a genuine
+    # zero-token call, which shouldn't happen in practice.
+    usage: UsageStats | None = None
 
 
 @dataclass
@@ -182,12 +186,36 @@ class Reasoner:
             },
         ]
 
-    async def _consume_stream(self, messages: list[dict]) -> ToolCall | None:
-        """Run one LLM streaming call and return the resolved ToolCall (or None)."""
+    async def _consume_stream(
+        self, messages: list[dict],
+    ) -> tuple[ToolCall | None, UsageStats | None]:
+        """Run one LLM streaming call and return (ToolCall, usage).
+
+        Usage is the last-observed usage chunk in the stream (OpenAI-compat
+        and Anthropic both emit it once at the tail; taking the last value
+        avoids double-counting if any provider ever streams deltas). None
+        when the provider didn't report usage.
+        """
         tool_call: ToolCall | None = None
+        usage: UsageStats | None = None
         async for chunk in self.llm.stream(messages=messages, tools=TOOL_SCHEMAS):
+            if chunk.get("type") == "usage":
+                usage = chunk["usage"]
+                continue
             tool_call = self._resolve_tool(chunk, tool_call)
-        return tool_call
+        return tool_call, usage
+
+    @staticmethod
+    def _merge_usage(
+        acc: UsageStats | None, new: UsageStats | None,
+    ) -> UsageStats | None:
+        """Sum usage across retry attempts. None + X = X (absence is sticky in
+        one direction only: if any attempt reported usage, the total reflects it)."""
+        if new is None:
+            return acc
+        if acc is None:
+            return new
+        return acc + new
 
     async def reason_once(self) -> Decision:
         """Single reasoning cycle without mid-stream cancellation."""
@@ -195,14 +223,20 @@ class Reasoner:
         obs = await self.build_payload()
         messages: list[dict] = self._build_messages(obs)
         tool_call: ToolCall | None = None
+        usage: UsageStats | None = None
         for attempt in range(self.max_parser_retries + 1):
-            tool_call = await self._consume_stream(messages)
+            tool_call, attempt_usage = await self._consume_stream(messages)
+            usage = self._merge_usage(usage, attempt_usage)
             if tool_call is None or not self._is_malformed(tool_call):
                 break
             if attempt == self.max_parser_retries:
                 break
             messages = messages + self._retry_messages(tool_call)
-        return Decision(tool_call=self._finalize(tool_call), reasoning_epoch=reasoning_epoch)
+        return Decision(
+            tool_call=self._finalize(tool_call),
+            reasoning_epoch=reasoning_epoch,
+            usage=usage,
+        )
 
     async def reason_once_cancellable(self) -> Decision | None:
         """Reason with mid-stream abort: if a HIGH event lands after this cycle
@@ -232,6 +266,7 @@ class Reasoner:
         watch_task = asyncio.create_task(watch_interrupt())
         try:
             tool_call: ToolCall | None = None
+            usage: UsageStats | None = None
             for attempt in range(self.max_parser_retries + 1):
                 # Short-circuit: if the watcher has already fired (interrupt
                 # arrived between attempts, or was stale before we started),
@@ -255,7 +290,8 @@ class Reasoner:
 
                 if exc := consume_task.exception():
                     raise exc
-                tool_call = consume_task.result()
+                tool_call, attempt_usage = consume_task.result()
+                usage = self._merge_usage(usage, attempt_usage)
 
                 if tool_call is None or not self._is_malformed(tool_call):
                     break
@@ -266,6 +302,7 @@ class Reasoner:
             return Decision(
                 tool_call=self._finalize(tool_call),
                 reasoning_epoch=reasoning_epoch,
+                usage=usage,
             )
         finally:
             if not watch_task.done():

@@ -45,10 +45,17 @@ def _event_to_dict(ev: Event) -> dict[str, Any]:
 
 def _decision_to_dict(d: Decision) -> dict[str, Any]:
     tc = d.tool_call
-    return {
+    out: dict[str, Any] = {
         "tool_call": {"name": tc.name, "args": dict(tc.args)},
         "reasoning_epoch": d.reasoning_epoch,
     }
+    # Only attach usage when the provider reported it. Omitting the key
+    # preserves "no data" as distinct from zero-filled counts in the JSONL
+    # schema — matters for post-hoc cache-hit-rate analysis, which has to
+    # divide by call count of *observed* usage, not all calls.
+    if d.usage is not None:
+        out["usage"] = d.usage.to_dict()
+    return out
 
 
 def _safe_json_default(obj: Any) -> Any:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from pathlib import Path
 from .compactor import BackgroundCompactor, Summariser, make_haiku_summariser
 from .dispatcher import Dispatcher, DispatchResult, TmuxPaneExecutor
 from .installer import install_pane_hooks
-from .llm import LiteLLMClient
+from .llm import LiteLLMClient, UsageStats
 from .payload import ActionRecord, build_rich_payload
 from .pipeline import PipelineRunner
 from .providers import load_profile, resolve_profile
@@ -160,6 +161,12 @@ async def run_agent(cfg: AgentConfig) -> str:
     result: dict[str, str] = {"summary": "", "status": "error"}
 
     async def handle(decision) -> None:
+        # Record telemetry first — pure arithmetic, can't raise. User-supplied
+        # on_decision hooks (display, logging) are arbitrary code; if one
+        # raises, we must not lose the per-decision spend. The tokens were
+        # spent the moment the LLM call returned; state.total_usage should
+        # reflect that regardless of whether downstream observers blow up.
+        state.add_usage(decision.usage)
         if cfg.on_decision is not None:
             cfg.on_decision(decision)
         session_logger.log_decision(decision)
@@ -188,5 +195,25 @@ async def run_agent(cfg: AgentConfig) -> str:
             pipeline.stop()
             compactor.stop()
             session_logger.close()
+            _emit_token_summary(state.total_usage)
 
     return f"{result['status']}: {result['summary']}"
+
+
+def _emit_token_summary(total: UsageStats) -> None:
+    """One-line session token-spend summary to stderr.
+
+    No-op when the provider reported no usage (all zeros) so runs against
+    a pure-stub test or a provider without usage telemetry don't print a
+    misleading all-zeros line. Stderr, not stdout: the CLI already writes
+    the agent's success/failure string to stdout and that's the machine-
+    parseable result.
+    """
+    if not total:
+        return
+    print(
+        f"tokens: in={total.input_tokens} out={total.output_tokens} "
+        f"cache_read={total.cache_read_tokens} "
+        f"cache_creation={total.cache_creation_tokens}",
+        file=sys.stderr,
+    )

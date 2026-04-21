@@ -927,6 +927,86 @@ async def test_reasoner_prompt_caching_keeps_json_parseable_per_block():
         _json.loads(block["text"])  # must not raise
 
 
+# --- Token-spend telemetry (Phase 1) ---
+
+
+async def test_reasoner_attaches_usage_to_decision():
+    """When the stream yields a usage chunk, the Decision carries UsageStats.
+
+    Token-spend telemetry is the only way to verify that the Anthropic
+    prompt-cache cut point (35c2608) is actually hitting cache —
+    cache_read_tokens > 0 is the observable signal.
+    """
+    from tmuxllm.llm import UsageStats
+
+    usage = UsageStats(input_tokens=100, output_tokens=50, cache_read_tokens=40)
+    llm = FakeLLM(
+        responses=[FakeToolCall(name="observe", args={})],
+        usage=usage,
+    )
+    state = AgentState()
+    r = Reasoner(llm=llm, state=state, build_payload=stub_payload, system_prompt="sys")
+    decision = await r.reason_once()
+    assert decision.usage is not None
+    assert decision.usage.input_tokens == 100
+    assert decision.usage.output_tokens == 50
+    assert decision.usage.cache_read_tokens == 40
+
+
+async def test_reasoner_decision_usage_is_none_when_provider_omits_usage():
+    """Control: if the stream never yields a usage chunk (provider doesn't
+    report usage), Decision.usage stays None so downstream callers can
+    distinguish "no data" from "zero tokens"."""
+    llm = FakeLLM(responses=[FakeToolCall(name="observe", args={})])  # no usage
+    state = AgentState()
+    r = Reasoner(llm=llm, state=state, build_payload=stub_payload, system_prompt="sys")
+    decision = await r.reason_once()
+    assert decision.usage is None
+
+
+async def test_reasoner_sums_usage_across_parser_retries():
+    """A malformed first attempt that retries into success must account for
+    BOTH calls' token cost — retries aren't free and the telemetry has to
+    reflect that or the cache-hit rate calc lies.
+    """
+    from tmuxllm.llm import UsageStats
+
+    malformed = FakeToolCall(name="send_text", args={"_raw": "oops"})
+    valid = FakeToolCall(name="send_text", args={"text": "ls"})
+    llm = FakeLLM(
+        responses=[malformed, valid],
+        usage=UsageStats(input_tokens=50, output_tokens=10),  # per call
+    )
+    state = AgentState()
+    r = Reasoner(llm=llm, state=state, build_payload=stub_payload, system_prompt="sys")
+    decision = await r.reason_once()
+    assert decision.usage is not None
+    # Both calls (malformed + retry) contributed.
+    assert decision.usage.input_tokens == 100
+    assert decision.usage.output_tokens == 20
+
+
+async def test_reasoner_cancellable_attaches_usage_to_decision():
+    """The real reason_loop path uses reason_once_cancellable — usage must
+    land there too, not just in the non-cancellable helper."""
+    from tmuxllm.llm import UsageStats
+
+    usage = UsageStats(input_tokens=200, cache_read_tokens=150)
+    llm = FakeLLM(
+        responses=[FakeToolCall(name="observe", args={})],
+        usage=usage,
+    )
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    state.interrupt.clear()
+    r = Reasoner(llm=llm, state=state, build_payload=stub_payload, system_prompt="sys")
+    decision = await r.reason_once_cancellable()
+    assert decision is not None
+    assert decision.usage is not None
+    assert decision.usage.input_tokens == 200
+    assert decision.usage.cache_read_tokens == 150
+
+
 async def test_reason_once_cancellable_prefers_consume_when_both_done(monkeypatch):
     """If both consume and watch appear in asyncio.wait's done set (scheduler
     race), consume's Decision must win over returning None."""

@@ -71,6 +71,51 @@ def test_session_logger_file_is_private(tmp_path):
     assert mode == 0o600
 
 
+def test_session_logger_decision_record_includes_usage(tmp_path):
+    """When Decision.usage is set, the decision record must carry a nested
+    `usage` dict. This is the schema replay consumers rely on to compute
+    prompt-cache hit rate and per-session cost."""
+    from tmuxllm.llm import UsageStats
+
+    log = tmp_path / "session.jsonl"
+    logger = SessionLogger(path=log)
+    decision = Decision(
+        tool_call=ToolCall(name="observe", args={}),
+        reasoning_epoch=7,
+        usage=UsageStats(
+            input_tokens=100, output_tokens=50,
+            cache_read_tokens=40, cache_creation_tokens=10,
+        ),
+    )
+    logger.log_decision(decision)
+    logger.close()
+
+    rec = _read_records(log)[0]
+    assert rec["type"] == "decision"
+    assert rec["data"]["usage"] == {
+        "input_tokens": 100,
+        "output_tokens": 50,
+        "cache_read_tokens": 40,
+        "cache_creation_tokens": 10,
+    }
+
+
+def test_session_logger_decision_without_usage_omits_key(tmp_path):
+    """If a decision has no usage (provider didn't report), the field is
+    omitted rather than zero-filled — "no data" ≠ "zero tokens". Keeps the
+    JSONL schema distinguishable for post-hoc analysis."""
+    log = tmp_path / "session.jsonl"
+    logger = SessionLogger(path=log)
+    decision = Decision(
+        tool_call=ToolCall(name="observe", args={}), reasoning_epoch=0,
+    )
+    logger.log_decision(decision)
+    logger.close()
+
+    rec = _read_records(log)[0]
+    assert "usage" not in rec["data"]
+
+
 def test_session_logger_flushes_each_record(tmp_path):
     """Records must appear on disk immediately — the whole point of a replay
     log is that it survives a crash. Buffering would defeat this."""
