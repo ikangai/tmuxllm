@@ -9,6 +9,11 @@ build/
 ~/.tmuxllm/
 .tmuxllm-test-*/
 .DS_Store
-.claude/
+# Ignore all of .claude/ (local agent config, sessions, etc.) EXCEPT the
+# `skills/` subtree — those are the MCP-server usage guides we ship as
+# part of the product. `!.claude/` re-includes the dir so the deeper
+# pattern can escape.
+.claude/*
+!.claude/skills/
 autoresearch-results.tsv
 .env
