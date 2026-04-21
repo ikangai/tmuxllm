@@ -11,6 +11,18 @@ For the Phase-0 implementation plan, read
 [`docs/plans/2026-04-16-phase-0-mvp-implementation.md`](docs/plans/2026-04-16-phase-0-mvp-implementation.md).
 For day-to-day contribution guidelines, read [`CLAUDE.md`](CLAUDE.md).
 
+## Three ways to use this
+
+| Mode | Command | Use when |
+| --- | --- | --- |
+| **Internal reasoner** | `tmuxllm <goal>` | You want tmuxllm's own LLM loop to drive the pane toward a natural-language goal. Requires a provider API key. |
+| **MCP server** | `tmuxllm-mcp` | You're using an MCP-speaking host (Claude Code, Cursor, Claude Desktop). The host's model calls `shell_*` tools; tmuxllm handles command completion, exit codes, and interactive-prompt detection. |
+| **CLI tool surface** | `tmuxllm-shell <sub>` | You're using a model or harness that only has shell access (Codex CLI, ChatGPT with a bash tool, your own scripts). Same feature set as the MCP mode; JSON on stdout, stateful sessions keyed by a tmux-socket id. |
+
+The MCP and CLI modes share one positioning: the consuming model IS the
+reasoner, and tmuxllm is just the shell-driving tool surface. They don't
+need an API key.
+
 ## Install & run
 
 Recommended install (isolated, globally callable, no venv to activate):
@@ -48,6 +60,56 @@ Power-user flags:
 - `--no-session-log` — disable the replay log entirely.
 
 For local development, `pip install -e '.[dev]'` inside a venv works too.
+
+### MCP server (`tmuxllm-mcp`)
+
+```sh
+pipx install '.[mcp]'        # or: pip install -e '.[mcp]' in a venv
+```
+
+Then point your MCP-speaking host at it. For Claude Code / Cursor / Claude
+Desktop, add to the host's MCP config:
+
+```json
+{ "mcpServers": { "tmuxllm": { "command": "tmuxllm-mcp" } } }
+```
+
+The host will discover 8 tools: `shell_start`, `shell_run`, `shell_send_text`,
+`shell_send_key`, `shell_send_signal`, `shell_observe`, `shell_wait`,
+`shell_end`. A Claude Code skill at `.claude/skills/tmuxllm-shell/SKILL.md`
+documents when to reach for them.
+
+### CLI tool surface (`tmuxllm-shell`)
+
+Same capabilities as the MCP server, exposed as a regular CLI for models
+that only have shell access (or for humans in scripts):
+
+```sh
+$ tmuxllm-shell start
+{"session_id": "tmuxllm-cli-abc123def456"}
+
+$ tmuxllm-shell run tmuxllm-cli-abc123def456 "npm test" --timeout 60
+{"stdout": "...", "exit_code": 1, "status": "settled", "pending_patterns": []}
+
+$ tmuxllm-shell observe tmuxllm-cli-abc123def456
+{"scrollback": "...", "current_command": "zsh", "is_idle": true, "pending_patterns": []}
+
+$ tmuxllm-shell end tmuxllm-cli-abc123def456
+{"ok": true}
+```
+
+Each session is one dedicated tmux server; `session_id` *is* the socket name
+so subsequent CLI calls reconnect by it — no daemon, no state file. `list`
+enumerates live sessions; `attach` forwards to `tmux attach` for human
+debugging of a stuck session. Exit code 0 = ok, 1 = runtime error,
+2 = usage error; errors go to stderr, JSON to stdout.
+
+Status discriminator on `run`:
+- `settled` — command completed; `exit_code` is valid.
+- `timeout` — `--timeout` elapsed; `stdout` is output-so-far; the
+  command is still running (use `observe`, `send-signal`, or `wait`).
+- `pattern_prompt` — an interactive prompt (`Password:`, `[y/N]`) fired
+  during the wait; respond with `send-text` + `send-key Enter`.
 
 ## Providers
 

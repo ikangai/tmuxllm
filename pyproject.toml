@@ -25,6 +25,7 @@ mcp = [
 [project.scripts]
 tmuxllm = "tmuxllm.cli:main"
 tmuxllm-mcp = "tmuxllm.mcp_server:main"
+tmuxllm-shell = "tmuxllm.cli_shell:main"
 
 [build-system]
 requires = ["setuptools>=68"]
