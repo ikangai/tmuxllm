@@ -114,3 +114,21 @@ def test_default_system_prompt_explains_compressed_scrollback_marker():
     like an error or adversarial injection."""
     assert "<COMPRESSED:" in _DEFAULT_SYSTEM_PROMPT
     assert "pane_log" in _DEFAULT_SYSTEM_PROMPT
+
+
+def test_default_system_prompt_biases_toward_shell_native_ipc():
+    """Multi-agent or IPC-using goals (two tmuxllm processes coordinating
+    via shared filesystem) must bias the LLM toward shell-callable
+    primitives — FIFOs, files, signals, socat-bridged sockets — rather
+    than wrapper-only primitives (POSIX MQ, shared memory, mmap,
+    semaphores) that smuggle a library into the "shell is the tool"
+    model. See CLAUDE.md §Multi-agent IPC patterns."""
+    prompt = _DEFAULT_SYSTEM_PROMPT.lower()
+    # Canonical shell-native primitive must be named so the LLM can
+    # pattern-match when it sees a coordination goal.
+    assert any(p in prompt for p in ("mkfifo", "fifo", "named pipe"))
+    # At least one wrapper-only family flagged as discouraged so the LLM
+    # knows the partition, not just the preferred half.
+    assert any(p in prompt for p in (
+        "posix mq", "message queue", "shared memory", "mmap", "semaphore",
+    ))

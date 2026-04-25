@@ -37,6 +37,15 @@ _DEFAULT_SYSTEM_PROMPT = (
     "When `current_observation.scrollback` equals a marker string starting "
     "with `<COMPRESSED:`, the scrollback content is identical to the tail of "
     "`current_observation.pane_log`; read `pane_log` for the actual bytes."
+    " "
+    "For coordination with another agent or process, default to shell-native "
+    "IPC: named pipes (`mkfifo` + blocking `cat <fifo>`) for turn signals, "
+    "regular files (with `tail -f`) for shared artifacts, signals "
+    "(`kill -USR1`) for lifecycle, `socat`/`nc` for sockets. Avoid POSIX "
+    "message queues, shared memory, `mmap`, and semaphores — these need a "
+    "Python/library wrapper and break the shell-as-tool model. Two-peer "
+    "conversational pattern: FIFO for turn signal + plain files for the "
+    "shared artifact."
 )
 
 
