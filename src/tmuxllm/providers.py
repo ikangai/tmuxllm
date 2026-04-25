@@ -20,6 +20,14 @@ class Profile:
     api_base: str | None = None
     api_key_env: str | None = None
     tool_dialect: str = "anthropic"
+    # Per-call output cap forwarded to the provider as `max_tokens`. Most
+    # provider defaults are the model's full context window (e.g. 65536 for
+    # gemini-3-flash); OpenRouter pre-authorizes that worst-case spend per
+    # request, so a key with a modest per-key spending limit gets 402'd
+    # before the call even runs. Single agent decisions almost never need
+    # more than ~1k output tokens; cap at a reasonable headroom on profiles
+    # where this matters. `None` = no cap (LiteLLM / provider default).
+    max_tokens: int | None = None
     # Semantic-compaction fallback (design §7 (z)). When the rolling_summary
     # exceeds `haiku_fallback_trigger_chars`, the compactor invokes a small
     # model (typically Claude Haiku but any LiteLLM model works) to compress

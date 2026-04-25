@@ -11,7 +11,7 @@ from pathlib import Path
 from .compactor import BackgroundCompactor, Summariser, make_haiku_summariser
 from .dispatcher import Dispatcher, DispatchResult, TmuxPaneExecutor
 from .installer import install_pane_hooks
-from .llm import LiteLLMClient, UsageStats
+from .llm import CreditError, LiteLLMClient, UsageStats
 from .payload import ActionRecord, build_rich_payload
 from .pipeline import PipelineRunner
 from .providers import load_profile, resolve_profile
@@ -139,6 +139,7 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
         api_base=profile.api_base,
         api_key=os.environ.get(api_key_env),
         tool_dialect=profile.tool_dialect,
+        max_tokens=profile.max_tokens,
     )
 
     action_history: list[ActionRecord] = []
@@ -212,17 +213,36 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
             result["summary"] = decision.tool_call.args.get("summary", "")
             result["status"] = decision.tool_call.args.get("exit_status", "error")
 
-    async with asyncio.TaskGroup() as tg:
-        tg.create_task(pipeline.run())
-        tg.create_task(compactor.run())
-        try:
-            await pipeline.ready.wait()
-            await reasoner.reason_loop(on_decision=handle, terminate_on_done=True)
-        finally:
-            pipeline.stop()
-            compactor.stop()
-            session_logger.close()
-            _emit_token_summary(state.total_usage)
+    try:
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(pipeline.run())
+            tg.create_task(compactor.run())
+            try:
+                await pipeline.ready.wait()
+                await reasoner.reason_loop(on_decision=handle, terminate_on_done=True)
+            finally:
+                pipeline.stop()
+                compactor.stop()
+                session_logger.close()
+                _emit_token_summary(state.total_usage)
+    except BaseExceptionGroup as eg:
+        # If the loop crashed because the provider rejected the call for
+        # billing/credit reasons, return a clean structured result rather
+        # than letting a multi-layer LiteLLM stack trace propagate to the
+        # caller. The provider's diagnostic message (with top-up URL etc.)
+        # is preserved in `summary` so the user can act on it.
+        credit = next(
+            (leaf for leaf in _leaf_exceptions(eg) if isinstance(leaf, CreditError)),
+            None,
+        )
+        if credit is not None:
+            return AgentResult(
+                status="error",
+                summary=f"insufficient credits: {credit}",
+                total_usage=state.total_usage,
+                decisions=decisions_count,
+            )
+        raise
 
     return AgentResult(
         status=result["status"],
@@ -230,6 +250,21 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
         total_usage=state.total_usage,
         decisions=decisions_count,
     )
+
+
+def _leaf_exceptions(eg: BaseExceptionGroup) -> list[BaseException]:
+    """Flatten a (possibly nested) ExceptionGroup into its leaf exceptions.
+
+    Duplicated from `cli._leaf_exceptions` rather than imported to avoid a
+    circular import (`cli` → `agent`); the helper is small and pure.
+    """
+    out: list[BaseException] = []
+    for exc in eg.exceptions:
+        if isinstance(exc, BaseExceptionGroup):
+            out.extend(_leaf_exceptions(exc))
+        else:
+            out.append(exc)
+    return out
 
 
 def _emit_token_summary(total: UsageStats) -> None:

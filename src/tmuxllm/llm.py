@@ -10,6 +10,40 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
 
 
+class CreditError(RuntimeError):
+    """Provider rejected the request for billing/credit reasons.
+
+    Wraps the provider's diagnostic in a tmuxllm-typed exception so
+    `run_agent` can return a clean
+    `AgentResult(status="error", summary="insufficient credits: ...")`
+    instead of letting a multi-layer LiteLLM stack trace bubble up to
+    the calling agent.
+    """
+
+
+# Substrings that uniquely identify a credit/billing rejection across the
+# providers tmuxllm currently supports. Matched case-insensitively against
+# `str(exc)` — LiteLLM's wrapped exception text usually carries the
+# provider's original diagnostic JSON, so substring matching is robust
+# enough for the canonical "we ran out of money" cases.
+_CREDIT_ERROR_NEEDLES: tuple[str, ...] = (
+    "requires more credits",        # OpenRouter
+    "credit balance is too low",    # Anthropic
+    "exceeded your current quota",  # OpenAI / OpenAI-compat quota
+    "402 payment required",         # generic HTTP 402
+    "insufficient credits",         # generic
+    "insufficient_quota",           # OpenAI error code
+)
+
+
+def _is_credit_error(exc: BaseException) -> bool:
+    """Return True iff `exc`'s stringified form matches a known credit/
+    billing-rejection signature. Used by `LiteLLMClient.stream` to remap
+    the LiteLLM exception zoo onto a single typed `CreditError`."""
+    msg = str(exc).lower()
+    return any(needle in msg for needle in _CREDIT_ERROR_NEEDLES)
+
+
 def _coerce_int(obj: object, key: str) -> int:
     """Read `key` from a dict or attribute-bearing object; treat missing/None as 0.
 
@@ -177,6 +211,7 @@ class LiteLLMClient:
     api_key: str | None = None
     timeout_s: float | None = None
     tool_dialect: str = "anthropic"
+    max_tokens: int | None = None
 
     async def stream(
         self, *, messages: list[dict], tools: list[dict],
@@ -207,8 +242,15 @@ class LiteLLMClient:
         }
         if self.timeout_s is not None:
             kwargs["timeout"] = self.timeout_s
+        if self.max_tokens is not None:
+            kwargs["max_tokens"] = self.max_tokens
 
-        resp = await litellm.acompletion(**kwargs)
+        try:
+            resp = await litellm.acompletion(**kwargs)
+        except Exception as exc:
+            if _is_credit_error(exc):
+                raise CreditError(str(exc)) from exc
+            raise
 
         # LiteLLM emits OpenAI-style streaming chunks even for Anthropic:
         # tool-call info arrives as `choices[0].delta.tool_calls[].function`
