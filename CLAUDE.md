@@ -56,6 +56,55 @@ tmux pane → Sensor → Classifier → State (log + epoch++ + interrupt)
 Five modules, one shared `AgentState` object, one asyncio event loop, one tmux
 session. See the design doc §4 for module responsibilities and invariants.
 
+### Multi-agent IPC patterns
+
+tmuxllm doesn't ship a multi-agent runtime — but two `tmuxllm` processes
+sharing a filesystem give you exactly that, with Unix IPC as the channel.
+Each pane has its own LLM reasoner; coordination is whatever the shell
+already exposes.
+
+**Constraint:** tmuxllm's tool surface is the shell, so IPC primitives
+must be shell-callable to stay in scope. Partition:
+
+| Shell-native (free) | Needs a wrapper |
+|---|---|
+| signals (`kill -USR1`) | POSIX message queues (`mq_open`) |
+| named pipes (`mkfifo`) | POSIX shared memory (`shm_open`) |
+| regular files (`tail -f`) | `mmap` |
+| TCP / UDS via `socat` / `nc` | semaphores |
+
+Wrapper-only primitives mean smuggling a library into the "shell is the
+tool" model — only worth it when the primitive unlocks a capability
+shell-native ones can't (priority queues, lock-free shared state). If we
+do, ship a thin CLI helper (e.g. `tmuxllm-mq`) so the LLM still calls
+shell, not Python.
+
+Pattern selection by scale:
+
+- **2 peers, conversational** → FIFO (turn signal) + files (artifact).
+  Blocking `cat <fifo>` gives natural backpressure; tmuxllm's settling
+  gates wake the reasoner on arrival.
+- **N agents, task dispatch** → POSIX message queue with helper CLI.
+- **N agents, shared state** → SQLite or mmap-backed file (concurrent
+  readers, transactional writes, shell-callable via `sqlite3`).
+- **Cross-host** → TCP loopback, or a real broker (NATS, Redis).
+
+**Canonical demo: editor / author.** Two `tmuxllm --json` processes,
+`manuscript.md` + `feedback.md` as artifacts, two FIFOs (`au2ed` /
+`ed2au`) as turn signals. Author drafts → signals → blocks. Editor reads
+draft → writes feedback or `APPROVED` → signals. Both agents have their
+own LLM reasoner with their own persona/system prompt. The setup needs
+no tmuxllm code changes — it's just shell:
+
+```sh
+mkdir /tmp/scenario
+mkfifo /tmp/scenario/au2ed /tmp/scenario/ed2au
+touch /tmp/scenario/manuscript.md /tmp/scenario/feedback.md
+tmuxllm --json --profile X "<author goal>" &
+tmuxllm --json --profile X "<editor goal>" &
+wait
+```
+
 ### Testing conventions
 
 - **TDD first.** Every new module starts with a failing test. Plan tasks are
