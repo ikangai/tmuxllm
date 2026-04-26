@@ -36,7 +36,13 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-tmuxllm = ["scripts/agent-trigger", "profiles/*.yaml"]
+tmuxllm = [
+    "scripts/agent-trigger",
+    "profiles/*.yaml",
+    "skills/*/SKILL.md",
+    "skills/*/run.sh",
+    "skills/*/*.py",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
