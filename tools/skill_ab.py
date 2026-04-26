@@ -38,10 +38,6 @@ class RunResult:
     wall_seconds: float
 
     @property
-    def total_tokens(self) -> int:
-        return self.input_tokens + self.output_tokens
-
-    @property
     def billable_tokens(self) -> int:
         # Cache reads bill at ~10% on Anthropic; this is an order-of-magnitude
         # heuristic, not a real cost calc. Use it for relative comparison only.
@@ -58,9 +54,28 @@ _TOKENS_RE = re.compile(
 )
 
 
+def _safe_last_json(stdout: str) -> dict:
+    """Walk lines from the bottom; return the first parseable JSON object.
+
+    Returns {} on no match. Tolerates empty stdout, non-JSON noise, and
+    trailing decorations after the JSON line.
+    """
+    for line in reversed(stdout.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return {}
+
+
 def _parse_run(label: str, stdout: str, stderr: str, wall_s: float) -> RunResult:
     """Extract status/summary/decisions/tokens from a tmuxllm --json run."""
-    payload = json.loads(stdout.strip().splitlines()[-1])
+    payload = _safe_last_json(stdout)
     m = _TOKENS_RE.search(stderr)
     if m:
         in_t, out_t, cr_t, cc_t = (int(g) for g in m.groups())
@@ -73,8 +88,8 @@ def _parse_run(label: str, stdout: str, stderr: str, wall_s: float) -> RunResult
         cc_t = tok.get("cache_creation_tokens", 0)
     return RunResult(
         label=label,
-        status=payload["status"],
-        summary=payload["summary"],
+        status=payload.get("status", "error"),
+        summary=payload.get("summary", "<no payload parsed>"),
         decisions=payload.get("decisions", 0),
         input_tokens=in_t,
         output_tokens=out_t,
@@ -116,13 +131,13 @@ def main(argv: list[str] | None = None) -> int:
     rows = [with_skill, without]
     print(
         f"{'label':<16} {'status':<8} {'in':>7} {'out':>6} "
-        f"{'cache_r':>8} {'decisions':>10} {'wall_s':>8}",
+        f"{'cache_r':>8} {'bill':>9} {'decisions':>10} {'wall_s':>8}",
     )
     for r in rows:
         print(
             f"{r.label:<16} {r.status:<8} {r.input_tokens:>7} "
             f"{r.output_tokens:>6} {r.cache_read_tokens:>8} "
-            f"{r.decisions:>10} {r.wall_seconds:>8.1f}",
+            f"{r.billable_tokens:>9} {r.decisions:>10} {r.wall_seconds:>8.1f}",
         )
 
     if without.billable_tokens > 0:

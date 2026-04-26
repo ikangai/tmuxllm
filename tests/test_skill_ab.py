@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
+import sys
 
 import pytest
 
@@ -37,21 +37,44 @@ def test_parse_run_falls_back_to_json_tokens():
     assert r.output_tokens == 2
 
 
-@pytest.mark.e2e
-def test_skill_ab_run_against_codebase_trio():
-    """End-to-end: run codebase-trio with-skill vs from-scratch.
+def test_parse_run_handles_empty_stdout():
+    """Empty stdout must not crash; status defaults to 'error'."""
+    r = _parse_run("test", "", "", 0.0)
+    assert r.status == "error"
+    assert r.summary == "<no payload parsed>"
+    assert r.decisions == 0
+    assert r.input_tokens == 0
 
-    Validates the thesis empirically. Costs ~$0.40-1.00 per run.
-    Manual / scheduled — not part of the routine non-e2e suite.
-    """
-    if not os.environ.get("OPENROUTER_API_KEY"):
-        pytest.skip("OPENROUTER_API_KEY not set")
-    # Smoke-only: ensure the harness exits cleanly. Threshold-checking
-    # is left to the human running the comparison.
+
+def test_parse_run_handles_non_json_stdout():
+    """Non-JSON stdout (e.g. traceback) must not crash; status='error'."""
+    r = _parse_run("test", "some traceback\nfailed\n", "", 0.0)
+    assert r.status == "error"
+    assert r.summary == "<no payload parsed>"
+
+
+def test_parse_run_finds_json_when_not_last_line():
+    """Walk from bottom; pick the first parseable JSON line."""
+    stdout = (
+        '{"status":"success","summary":"ok","decisions":1,'
+        '"tokens":{"input_tokens":1,"output_tokens":1,'
+        '"cache_read_tokens":0,"cache_creation_tokens":0}}\n'
+        "DeprecationWarning: ...\n"
+    )
+    r = _parse_run("test", stdout, "", 0.0)
+    assert r.status == "success"
+    assert r.summary == "ok"
+    assert r.decisions == 1
+
+
+@pytest.mark.e2e
+def test_skill_ab_help_runs():
+    """Smoke: the harness CLI runs and shows --help. Real A/B is manual."""
     r = subprocess.run(
-        ["python", "tools/skill_ab.py", "--help"],
+        [sys.executable, "tools/skill_ab.py", "--help"],
         capture_output=True,
         text=True,
         check=False,
     )
     assert r.returncode == 0
+    assert "--skill" in r.stdout
