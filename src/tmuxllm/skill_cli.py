@@ -4,7 +4,36 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+from pathlib import Path
+
+from .skills import discover_skills
+
+
+def _skill_dirs() -> list[Path]:
+    """[bundled, user] skill dirs in discovery order.
+
+    `TMUXLLM_SKILLS_DIR` overrides both for testing.
+    """
+    override = os.environ.get("TMUXLLM_SKILLS_DIR")
+    if override:
+        return [Path(override)]
+    bundled = Path(__file__).parent / "skills"
+    xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    user = Path(xdg) / "tmuxllm" / "skills"
+    return [bundled, user]
+
+
+def _cmd_list() -> int:
+    skills = discover_skills(_skill_dirs())
+    if not skills:
+        print("(no skills found)", file=sys.stderr)
+        return 0
+    width = max(len(s.name) for s in skills)
+    for s in sorted(skills, key=lambda x: x.name):
+        print(f"{s.name:<{width}}  {s.description}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -27,6 +56,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = p.parse_args(argv)
 
+    if args.cmd == "list":
+        return _cmd_list()
     print(
         f"tmuxllm-skill: subcommand '{args.cmd}' not yet implemented",
         file=sys.stderr,
