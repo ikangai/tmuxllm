@@ -15,7 +15,7 @@
 # $WS/final.md to $JOURNAL/$(date +%Y-%m-%d).md.
 #
 # Usage:
-#   examples/codebase-trio/run.sh
+#   tmuxllm-skill run codebase-trio
 #
 # Env overrides:
 #   TMUXLLM_PROFILE   provider profile (default: claude-opus)

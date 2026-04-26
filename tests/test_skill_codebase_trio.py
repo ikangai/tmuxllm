@@ -30,4 +30,4 @@ def test_codebase_trio_skill_run_sh_dry_run():
         env=env,
     )
     assert r.returncode == 0
-    assert "codebase-trio/run.sh" in r.stdout
+    assert "tmuxllm/skills/codebase-trio/run.sh" in r.stdout

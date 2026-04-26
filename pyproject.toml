@@ -41,6 +41,7 @@ tmuxllm = [
     "profiles/*.yaml",
     "skills/*/SKILL.md",
     "skills/*/run.sh",
+    "skills/*/*.yaml",
     "skills/*/*.py",
 ]
 

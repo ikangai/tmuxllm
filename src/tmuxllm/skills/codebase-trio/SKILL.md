@@ -64,3 +64,61 @@ Use launchd (macOS) or cron (Linux). Example launchd plist that runs at 09:00:
 </dict>
 </plist>
 ```
+
+### Linux scheduling (cron)
+
+```cron
+0 9 * * * cd /path/to/repo && TMUXLLM_PROFILE=openrouter-sonnet OPENROUTER_API_KEY=... tmuxllm-skill run codebase-trio >> /tmp/codebase-trio.log 2>&1
+```
+
+Either way, expect `~/.local/share/tmuxllm/journal/YYYY-MM-DD.md` to
+accumulate one entry per day.
+
+## Channel
+
+```
+$WS/draft.md      ← writer writes; critic + editor read
+$WS/critique.md   ← critic writes; editor reads
+$WS/final.md      ← editor writes (the journal entry)
+$WS/wr2cr (FIFO)  ← writer signals "draft ready"
+$WS/cr2ed (FIFO)  ← critic signals "critique ready"
+```
+
+Topology: linear handoff. Writer → critic → editor → exit. Each agent
+signals the next and exits when its own work is done. The trailing
+`&& echo signaled` (or `&& echo published` for the editor) cue is what
+keeps the LLM from exiting before the FIFO write actually lands.
+
+## What this exercises that 2-agent IPC doesn't
+
+- **Three concurrent reasoners.** Three tmuxllm processes, three tmux
+  servers, three independent settling loops. The only shared channel is
+  the filesystem.
+- **Asymmetric roles via prompt alone.** Same model and profile; the
+  system prompts make them act as writer / critic / editor. The
+  framework doesn't know about "roles."
+- **Code-as-evidence loop.** The critic's value-add is *checking* the
+  writer's claims with `grep` / `git log` / `cat` — exactly the
+  shell-driving capability tmuxllm exists for, applied to a meta task.
+
+## Variations
+
+- **Add a revision loop.** Editor writes `REVISE: <reason>` instead of
+  signing off; writer reads `$WS/feedback.md`, revises, re-signals
+  critic. Cap rounds in each prompt.
+- **Different specialisations.** Swap the critic for a "documentation
+  critic" (checks against README/CLAUDE.md), or add a fourth
+  "summariser" who produces a one-line tweet from the final entry.
+- **Different topology.** Hub-and-spoke (editor central, writer +
+  critic on rays) for parallel critic+writer dialogue. More FIFOs,
+  more potential for deadlock — start with the linear ring.
+
+## Operational note for scheduled runs
+
+Wrap with `timeout 600` so a misbehaving agent doesn't deadlock the
+orchestrator (e.g. writer exits without signalling `wr2cr`, leaving
+critic blocked on `read`):
+
+```sh
+timeout 600 tmuxllm-skill run codebase-trio
+```
