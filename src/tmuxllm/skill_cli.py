@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -45,6 +47,33 @@ def _cmd_read(name: str) -> int:
     return 1
 
 
+def _cmd_run(name: str, args: list[str], *, dry_run: bool) -> int:
+    skill = next(
+        (s for s in discover_skills(_skill_dirs()) if s.name == name),
+        None,
+    )
+    if skill is None:
+        print(f"tmuxllm-skill: no such skill: {name}", file=sys.stderr)
+        return 1
+    run_sh = skill.path / "run.sh"
+    if run_sh.exists():
+        cmd = ["bash", str(run_sh), *args]
+        if dry_run:
+            print(" ".join(shlex.quote(c) for c in cmd))
+            return 0
+        return subprocess.run(cmd, check=False).returncode
+
+    # Prompt-only skill: construct a tmuxllm goal from body + args.
+    goal = f"{skill.body.strip()}\n\n## Goal\n{' '.join(args)}".strip()
+    if dry_run:
+        print(f"tmuxllm --json {shlex.quote(goal)}")
+        return 0
+    return subprocess.run(
+        ["tmuxllm", "--json", goal],
+        check=False,
+    ).returncode
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse argv, dispatch to the chosen subcommand."""
     p = argparse.ArgumentParser(
@@ -69,6 +98,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_list()
     if args.cmd == "read":
         return _cmd_read(args.name)
+    if args.cmd == "run":
+        return _cmd_run(args.name, args.args, dry_run=args.dry_run)
     print(
         f"tmuxllm-skill: subcommand '{args.cmd}' not yet implemented",
         file=sys.stderr,
