@@ -5,8 +5,6 @@ from __future__ import annotations
 import subprocess
 import sys
 
-import pytest
-
 from tools.skill_ab import _parse_run, _run_with_skill
 
 
@@ -92,7 +90,6 @@ def test_run_with_skill_reads_result_json(tmp_path, monkeypatch):
     assert r.output_tokens == 22
 
 
-@pytest.mark.e2e
 def test_skill_ab_help_runs():
     """Smoke: the harness CLI runs and shows --help. Real A/B is manual."""
     r = subprocess.run(
