@@ -180,6 +180,36 @@ so the calling agent loses the intelligent orchestration that is the
 point of tmuxllm. Default to `run_task` / `tmuxllm --json`; drop to
 primitives only when delegation isn't the shape of the problem.
 
+## Skills
+
+A skill is a `SKILL.md` (markdown body + YAML frontmatter) plus an
+optional `run.sh`, packaged on the same shell+filesystem substrate as
+the rest of tmuxllm. Skills capture reusable multi-step recipes — the
+shell glue, agent prompts, and topology — so the calling agent just
+invokes the recipe by name. Prompt-only skills (no `run.sh`) consume
+LLM tokens via the configured profile when run, since they shell out to
+`tmuxllm --json` with the SKILL.md body as the goal.
+
+Skills live in two locations (later wins):
+
+- `src/tmuxllm/skills/<name>/` — bundled with the package
+- `$XDG_DATA_HOME/tmuxllm/skills/<name>/` — user-installed (overrides bundled)
+
+The `tmuxllm-skill` CLI exposes three verbs:
+
+```sh
+tmuxllm-skill list                       # name + description for each skill
+tmuxllm-skill read <name>                # print the SKILL.md
+tmuxllm-skill run <name> [args...]       # exec run.sh, or shell out to tmuxllm --json
+```
+
+The bundled `codebase-trio` skill is a three-agent codebase journal
+(writer / critic / editor coordinating over FIFOs + files) — invoke
+with `tmuxllm-skill run codebase-trio`.
+
+For the architectural rationale, read
+[`docs/plans/2026-04-26-skills-architecture.md`](docs/plans/2026-04-26-skills-architecture.md).
+
 ## Providers
 
 | Profile | Model | API key env |

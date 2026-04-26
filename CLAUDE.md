@@ -129,13 +129,16 @@ tmuxllm-skill run <name> --dry-run [args...]   # print the resolved command with
 
 `run` execs the skill's `run.sh` with forwarded args when present; otherwise
 it constructs a goal from the SKILL.md body + args and shells out to
-`tmuxllm --json`.
+`tmuxllm --json`. Prompt-only skills therefore consume LLM tokens via the
+configured profile on every invocation.
 
 **Bundled skills:** `codebase-trio` (three-agent codebase journal —
 writer/critic/editor over FIFOs+files) is the first. Invoke with
 `tmuxllm-skill run codebase-trio`.
 
-**Architecture plan:** `docs/plans/2026-04-26-skills-architecture.md`.
+**Architecture plan:** `docs/plans/2026-04-26-skills-architecture.md` —
+detailed Phase 1 task breakdown, roadmap for Phases 2-6 (agent-authored
+skills, MCP-via-CLI, persistent multi-agent, full recursion, audit).
 
 ### Testing conventions
 
