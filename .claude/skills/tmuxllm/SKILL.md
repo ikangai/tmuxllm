@@ -36,7 +36,7 @@ Reach for tmuxllm when the task involves any of:
 completion ambiguity (`echo $HOME`, simple pipes). A native bash tool is
 fine for that — tmuxllm's overhead is wasted.
 
-## Two modes — pick delegation by default
+## Three modes — pick delegation by default
 
 ### Mode 1 — Delegation (primary)
 
@@ -121,6 +121,27 @@ terminal.
 - `"pattern_prompt"` — blocked on `Password:` / `[y/N]`. Respond with
   `send-text` + `send-key Enter` (or the MCP equivalents).
 
+### Mode 3 — Skills (packaged playbooks)
+
+Use when the same multi-agent / multi-step recipe gets invoked repeatedly.
+A skill is a `SKILL.md` (YAML frontmatter + body) plus optional `run.sh` —
+bundled with tmuxllm or installed under `$XDG_DATA_HOME/tmuxllm/skills/`.
+The skill encapsulates the topology (FIFOs, file layout, agent prompts);
+you just call it.
+
+```sh
+tmuxllm-skill list                  # → "codebase-trio: three-agent ..."
+tmuxllm-skill read codebase-trio    # print SKILL.md (frontmatter + body)
+tmuxllm-skill run codebase-trio     # exec run.sh, or shell out to tmuxllm --json
+                                    #   with body+args as goal if no run.sh
+tmuxllm-skill run <name> --dry-run [args...]   # print the resolved command
+```
+
+`run` execs `run.sh` with forwarded args when present; for prompt-only
+skills it constructs a goal from the body + args and shells out to
+`tmuxllm --json`. The bundled `codebase-trio` (under
+`src/tmuxllm/skills/codebase-trio/`) is a reference for the layout.
+
 ## Worked examples
 
 ### Example 1 — Delegation: fix failing tests
@@ -196,8 +217,9 @@ exits — no release loop, no "editor releases peers" step. The trailing
 cue that the FIFO write actually completed before it calls `done`;
 without it, the LLM can exit too eagerly and kill the FIFO write
 mid-flight. Same primitives (FIFO + files) as the 2-agent
-editor-author demo, +1 peer. Full runnable version with cron/launchd
-schedules: `examples/codebase-trio/`.
+editor-author demo, +1 peer. Full runnable version is bundled as a
+skill: `tmuxllm-skill run codebase-trio` (source under
+`src/tmuxllm/skills/codebase-trio/`).
 
 ## Setup
 

@@ -105,6 +105,38 @@ tmuxllm --json --profile X "<editor goal>" &
 wait
 ```
 
+### Skills
+
+A skill is a markdown spec (`SKILL.md` with YAML frontmatter) plus optional
+bundled code (`run.sh`, helpers), packaged on the same shell+filesystem
+substrate the rest of tmuxllm rides on. The spec is the source of truth;
+the code is whatever shell glue the skill needs.
+
+**Where skills live:**
+
+- `src/tmuxllm/skills/<name>/` — bundled (ships with the package)
+- `$XDG_DATA_HOME/tmuxllm/skills/<name>/` — user-installed (overrides bundled)
+- `$TMUXLLM_SKILLS_DIR` — explicit override, used in tests
+
+**CLI verbs** (entry point `tmuxllm-skill = "tmuxllm.skill_cli:main"`):
+
+```
+tmuxllm-skill list                       # name + description for each skill
+tmuxllm-skill read <name>                # print the SKILL.md
+tmuxllm-skill run <name> [args...]       # run.sh if present, else tmuxllm --json with body+args as goal
+tmuxllm-skill run <name> --dry-run [args...]   # print the resolved command without executing
+```
+
+`run` execs the skill's `run.sh` with forwarded args when present; otherwise
+it constructs a goal from the SKILL.md body + args and shells out to
+`tmuxllm --json`.
+
+**Bundled skills:** `codebase-trio` (three-agent codebase journal —
+writer/critic/editor over FIFOs+files) is the first. Invoke with
+`tmuxllm-skill run codebase-trio`.
+
+**Architecture plan:** `docs/plans/2026-04-26-skills-architecture.md`.
+
 ### Testing conventions
 
 - **TDD first.** Every new module starts with a failing test. Plan tasks are

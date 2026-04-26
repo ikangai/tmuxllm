@@ -146,3 +146,15 @@ def test_skill_cli_run_dry_run_prints_goal_for_prompt_only_skill(tmp_path):
     assert r.returncode == 0
     assert "Guidance" in r.stdout
     assert "tell me what to do" in r.stdout
+
+
+def test_skill_cli_run_unknown_skill_errors(tmp_path):
+    """`run does-not-exist` exits 1, prints diagnostic to stderr."""
+    r = subprocess.run(
+        [sys.executable, "-m", "tmuxllm.skill_cli", "run", "does-not-exist"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "TMUXLLM_SKILLS_DIR": str(tmp_path)},
+    )
+    assert r.returncode == 1
+    assert "does-not-exist" in r.stderr.lower()
