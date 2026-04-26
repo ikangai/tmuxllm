@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -112,6 +115,41 @@ def _run(label: str, cmd: list[str]) -> RunResult:
     return _parse_run(label, p.stdout, p.stderr, elapsed)
 
 
+def _run_with_skill(skill_name: str) -> RunResult:
+    """Run a skill, prefer reading $WS/result.json over stdout.
+
+    `run.sh` skills like codebase-trio don't emit JSON on stdout — they
+    print human-readable orchestrator output and write the structured
+    envelope to $WS/result.json. We pin WS to a temp dir, run the skill,
+    then parse result.json. Falls back to stdout if the skill doesn't
+    write a result.json (graceful degradation for prompt-only skills).
+    """
+    ws = tempfile.mkdtemp(prefix="skill-ab-with-")
+    env = {**os.environ, "WS": ws}
+    start = time.monotonic()
+    p = subprocess.run(
+        [sys.executable, "-m", "tmuxllm.skill_cli", "run", skill_name],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    elapsed = time.monotonic() - start
+    if p.returncode != 0:
+        print(
+            f"with-skill: exit {p.returncode}\nstderr:\n{p.stderr}",
+            file=sys.stderr,
+        )
+    result_json = Path(ws) / "result.json"
+    if result_json.exists():
+        return _parse_run("with-skill", result_json.read_text(), p.stderr, elapsed)
+    print(
+        f"warning: {skill_name} did not write {result_json}; falling back to stdout parse",
+        file=sys.stderr,
+    )
+    return _parse_run("with-skill", p.stdout, p.stderr, elapsed)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="skill-ab",
@@ -125,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = p.parse_args(argv)
 
-    with_skill = _run("with-skill", ["tmuxllm-skill", "run", args.skill])
+    with_skill = _run_with_skill(args.skill)
     without = _run("without-skill", ["tmuxllm", "--json", args.scratch_goal])
 
     rows = [with_skill, without]

@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from tools.skill_ab import _parse_run
+from tools.skill_ab import _parse_run, _run_with_skill
 
 
 def test_parse_run_extracts_tokens_from_stderr():
@@ -65,6 +65,31 @@ def test_parse_run_finds_json_when_not_last_line():
     assert r.status == "success"
     assert r.summary == "ok"
     assert r.decisions == 1
+
+
+def test_run_with_skill_reads_result_json(tmp_path, monkeypatch):
+    """When a skill writes $WS/result.json, the harness reads it instead of stdout."""
+    skill_dir = tmp_path / "fake-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("---\nname: fake-skill\ndescription: t\n---")
+    run_sh = skill_dir / "run.sh"
+    run_sh.write_text(
+        "#!/bin/bash\n"
+        'cat > "$WS/result.json" <<EOF\n'
+        '{"status":"success","summary":"fake","decisions":7,'
+        '"tokens":{"input_tokens":111,"output_tokens":22,'
+        '"cache_read_tokens":0,"cache_creation_tokens":0}}\n'
+        "EOF\n",
+    )
+    run_sh.chmod(0o755)
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", str(tmp_path))
+
+    r = _run_with_skill("fake-skill")
+    assert r.status == "success"
+    assert r.summary == "fake"
+    assert r.decisions == 7
+    assert r.input_tokens == 111
+    assert r.output_tokens == 22
 
 
 @pytest.mark.e2e

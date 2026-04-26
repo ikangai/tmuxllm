@@ -40,6 +40,11 @@ command -v tmuxllm >/dev/null 2>&1 || {
     exit 2
 }
 
+command -v jq >/dev/null 2>&1 || {
+    echo "error: jq not on PATH (required for result.json aggregation)" >&2
+    exit 2
+}
+
 [ -d "$REPO" ] || {
     echo "error: REPO=$REPO is not a directory" >&2
     exit 2
@@ -193,6 +198,23 @@ echo "[orchestrator] writer exit: $W_RC  result: $(cat "$WS/writer.json" 2>/dev/
 echo "[orchestrator] critic exit: $C_RC  result: $(cat "$WS/critic.json" 2>/dev/null || echo '<no output>')"
 echo "[orchestrator] editor exit: $E_RC  result: $(cat "$WS/editor.json" 2>/dev/null || echo '<no output>')"
 echo
+
+# Aggregate per-agent JSONs into one envelope for the A/B harness.
+if [ -s "$WS/writer.json" ] && [ -s "$WS/critic.json" ] && [ -s "$WS/editor.json" ]; then
+    jq -s '{
+      status: (if all(.status == "success") then "success" else "failure" end),
+      summary: (map(.summary) | join(" | ")),
+      decisions: (map(.decisions) | add),
+      tokens: {
+        input_tokens: (map(.tokens.input_tokens) | add),
+        output_tokens: (map(.tokens.output_tokens) | add),
+        cache_read_tokens: (map(.tokens.cache_read_tokens) | add),
+        cache_creation_tokens: (map(.tokens.cache_creation_tokens) | add)
+      }
+    }' "$WS/writer.json" "$WS/critic.json" "$WS/editor.json" > "$WS/result.json"
+else
+    printf '{"status":"error","summary":"one or more agents produced no JSON","decisions":0,"tokens":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_creation_tokens":0}}\n' > "$WS/result.json"
+fi
 
 if [ -s "$WS/final.md" ]; then
     cp "$WS/final.md" "$JOURNAL/$DATE.md"
