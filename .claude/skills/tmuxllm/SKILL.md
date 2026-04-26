@@ -174,6 +174,31 @@ tmuxllm-shell wait "$SID" --timeout 60
 tmuxllm-shell end "$SID"
 ```
 
+### Example 5 — Multi-agent: three agents producing a daily journal entry
+
+Three `tmuxllm --json` processes (writer / critic / editor) coordinating
+via FIFOs and files. Writer drafts a finding about a codebase, critic
+validates the claims with `grep` / `git log`, editor synthesizes the
+final entry. Linear handoff: each agent signals the next and exits.
+
+```sh
+mkfifo $WS/wr2cr $WS/cr2ed
+tmuxllm --json "WRITER ... write $WS/draft.md; echo ready > $WS/wr2cr && echo signaled" &
+tmuxllm --json "CRITIC ... read < $WS/wr2cr; verify; write $WS/critique.md; echo ready > $WS/cr2ed && echo signaled" &
+tmuxllm --json "EDITOR ... read < $WS/cr2ed; write $WS/final.md; ls $WS/final.md && echo published" &
+wait
+cp $WS/final.md $JOURNAL/$(date +%F).md
+```
+
+Pattern: linear handoff. Each agent does its work, signals the next,
+exits — no release loop, no "editor releases peers" step. The trailing
+`&& echo signaled`/`&& echo published` gives the LLM a visible pane
+cue that the FIFO write actually completed before it calls `done`;
+without it, the LLM can exit too eagerly and kill the FIFO write
+mid-flight. Same primitives (FIFO + files) as the 2-agent
+editor-author demo, +1 peer. Full runnable version with cron/launchd
+schedules: `examples/codebase-trio/`.
+
 ## Setup
 
 Install for shell use (no MCP extras needed):
