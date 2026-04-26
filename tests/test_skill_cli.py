@@ -55,3 +55,32 @@ def test_skill_cli_list_empty(tmp_path):
     )
     assert r.returncode == 0
     assert "no skills" in r.stderr.lower()
+
+
+def test_skill_cli_read_prints_skill_md(tmp_path):
+    """`read <name>` prints the full SKILL.md (frontmatter + body)."""
+    (tmp_path / "demo").mkdir()
+    (tmp_path / "demo" / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: x\n---\n# Body\nContent.",
+    )
+    r = subprocess.run(
+        [sys.executable, "-m", "tmuxllm.skill_cli", "read", "demo"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "TMUXLLM_SKILLS_DIR": str(tmp_path)},
+    )
+    assert r.returncode == 0
+    assert "# Body" in r.stdout
+    assert "Content" in r.stdout
+
+
+def test_skill_cli_read_unknown_skill_errors(tmp_path):
+    """`read missing` exits 1, prints diagnostic to stderr."""
+    r = subprocess.run(
+        [sys.executable, "-m", "tmuxllm.skill_cli", "read", "missing"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "TMUXLLM_SKILLS_DIR": str(tmp_path)},
+    )
+    assert r.returncode == 1
+    assert "missing" in r.stderr.lower()

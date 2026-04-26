@@ -36,6 +36,15 @@ def _cmd_list() -> int:
     return 0
 
 
+def _cmd_read(name: str) -> int:
+    for s in discover_skills(_skill_dirs()):
+        if s.name == name:
+            print((s.path / "SKILL.md").read_text(), end="")
+            return 0
+    print(f"tmuxllm-skill: no such skill: {name}", file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse argv, dispatch to the chosen subcommand."""
     p = argparse.ArgumentParser(
@@ -58,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "list":
         return _cmd_list()
+    if args.cmd == "read":
+        return _cmd_read(args.name)
     print(
         f"tmuxllm-skill: subcommand '{args.cmd}' not yet implemented",
         file=sys.stderr,
