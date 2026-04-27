@@ -45,31 +45,92 @@ class PatternHit:
     priority: bool = False
 
 
-# Patterns that emit HIGH-tier wake-up events. Reserved for *interactive*
-# pane states — situations where no shell command is finishing on its own
-# to signal settling completion, so the agent has to be woken up actively
-# or it would wait indefinitely for a quiet pane.
+# Patterns that emit HIGH-tier wake-up events. The principle: emit when
+# the LLM needs to STOP what it's doing — either because the pane is
+# waiting on it (interactive) or because retrying won't help (blocked
+# on something external). Settling completing naturally is fine for
+# everything else; observation flow handles "here's what happened."
 #
-# Deliberately NOT included: informational patterns like `error:` /
-# `fatal:` / `permission denied`. Those are state, not event — the bytes
-# appear in the pane and stay there. Normal settling lands on the
-# returned shell prompt within the settling window; the next observation
-# payload carries the error text verbatim; the LLM reads it and decides.
-# We don't need a wake-up signal for "an error happened and the command
-# already returned" — it's the LLM's job to interpret pane content. The
-# previous design re-emitted these patterns at 10 Hz on sticky pane
-# content, starving wait_for_settling and hanging the agent loop. Better
-# to leave informational text to observation flow and reserve events for
-# things that genuinely require a wake-up.
+# Two structural categories:
+#
+# 1. INTERACTIVE — the pane is silently waiting for input. No command
+#    is finishing on its own to signal settling, so wait_for_settling
+#    would wait indefinitely without a wake-up: password prompts,
+#    confirmation prompts, REPL / debugger prompts.
+#
+# 2. NEEDS-INTERVENTION — the last command failed for a reason that
+#    retrying with variations won't fix: missing config, missing auth,
+#    unreachable service. The pane *did* return to a shell prompt
+#    (settling completes naturally), but without surfacing this signal
+#    smaller models tend to mash variants of the same approach instead
+#    of bailing with a diagnosis. Distinct from generic errors —
+#    unrecoverable-without-external-help is a sharper category.
+#
+# Deliberately NOT included: generic `error:` / `fatal:` / plain
+# `permission denied`. Those are observational state — the bytes appear
+# in the pane, the LLM reads them in the next payload, decides what
+# they mean. Adding them as events created the sticky-pattern loop
+# bug (commits 0607938 + ffdd4d9). Reserve events for "the LLM cannot
+# make progress without changing approach", not "something went wrong."
 DEFAULT_PATTERNS: tuple[Pattern, ...] = (
+    # --- Interactive ---
     Pattern(
         "password",
         re.compile(r"[Pp]assword:\s*$|[Pp]assword\s+for\s", re.MULTILINE),
-        priority=True,
+        priority=True,  # echo window timeout — bypass settling
     ),
     Pattern("yn_prompt", re.compile(r"\[y/N\]|\[Y/n\]|\(y/n\)", re.IGNORECASE)),
     Pattern("gdb", re.compile(r"^\(gdb\)\s*$", re.MULTILINE)),
     Pattern("python_repl", re.compile(r"^>>>\s*$", re.MULTILINE)),
+    # --- Needs-intervention ---
+    # The agent's environment is missing something. Retrying the same
+    # command — or variants — won't help; the user needs to install
+    # the tool or supply the missing config. Captures: shell saying
+    # "command not found", explicit "is not configured" / "not
+    # configured" diagnostics, and the postfix-style "unable to use my
+    # own hostname" (which surfaces config gaps in MTAs and similar
+    # services).
+    Pattern(
+        "needs_config",
+        re.compile(
+            r"\bcommand not found\b"
+            r"|\bis not configured\b"
+            r"|\bnot configured\b"
+            r"|\bunable to use my own hostname\b"
+            r"|\bmissing required\b.*\b(env|environment|config)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # Authentication is the user's job, not the agent's. Don't try
+    # variations of the credentials — bail with a clear diagnosis.
+    Pattern(
+        "auth_required",
+        re.compile(
+            r"\b401\s+unauthorized\b"
+            r"|\bauthentication\s+required\b"
+            r"|\binvalid\s+credentials\b"
+            r"|\bauthentication\s+failed\b"
+            r"|\blogin\s+required\b"
+            r"|\bnot\s+authenticated\b"
+            r"|\btoken\s+(?:has\s+)?expired\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # Service / network unreachable. Sometimes recoverable (transient
+    # blip), often not (DNS misconfig, service down). The LLM should
+    # see this signal once and decide whether to retry or bail rather
+    # than mashing the same connection.
+    Pattern(
+        "service_unavailable",
+        re.compile(
+            r"\bconnection\s+refused\b"
+            r"|\bcould\s+not\s+resolve\s+host\b"
+            r"|\bname\s+or\s+service\s+not\s+known\b"
+            r"|\bno\s+route\s+to\s+host\b"
+            r"|\bnetwork\s+is\s+unreachable\b",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 

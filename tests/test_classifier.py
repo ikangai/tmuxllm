@@ -193,6 +193,106 @@ def test_matcher_propagates_priority_to_hit():
     assert pw_hit.priority is True
 
 
+def test_needs_config_pattern_catches_command_not_found():
+    """Most concrete needs-intervention case: the user invoked a tool
+    the system doesn't have. Retrying with variants won't help; the
+    LLM should bail."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    hits = m.scan("zsh: command not found: mail\n")
+    needs_config = [h for h in hits if h.name == "needs_config"]
+    assert len(needs_config) == 1
+
+
+def test_needs_config_pattern_catches_postfix_hostname():
+    """The exact failure mode that motivated this pattern: postfix
+    can't validate its own hostname — config issue, agent can't fix."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    hits = m.scan("unknown: fatal: unable to use my own hostname\n")
+    assert any(h.name == "needs_config" for h in hits)
+
+
+def test_needs_config_pattern_catches_not_configured():
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    hits = m.scan("Error: postfix is not configured for this domain\n")
+    assert any(h.name == "needs_config" for h in hits)
+
+
+def test_auth_required_pattern_catches_401():
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    hits = m.scan("HTTP/1.1 401 Unauthorized\n")
+    assert any(h.name == "auth_required" for h in hits)
+
+
+def test_auth_required_pattern_catches_invalid_credentials():
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    hits = m.scan("Error: Invalid credentials\n")
+    assert any(h.name == "auth_required" for h in hits)
+
+
+def test_auth_required_pattern_catches_token_expired():
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    hits = m.scan("Auth error: token has expired, please re-authenticate\n")
+    assert any(h.name == "auth_required" for h in hits)
+
+
+def test_service_unavailable_catches_connection_refused():
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    hits = m.scan("curl: (7) Failed to connect to localhost: Connection refused\n")
+    assert any(h.name == "service_unavailable" for h in hits)
+
+
+def test_service_unavailable_catches_dns_failure():
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    hits = m.scan("curl: (6) Could not resolve host: nonexistent.invalid\n")
+    assert any(h.name == "service_unavailable" for h in hits)
+
+
+def test_intervention_patterns_are_not_priority():
+    """Needs-intervention patterns wake the agent up but don't bypass
+    settling. Only password (echo-window-time-sensitive) is priority."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+
+    intervention = {"needs_config", "auth_required", "service_unavailable"}
+    for p in DEFAULT_PATTERNS:
+        if p.name in intervention:
+            assert p.priority is False, f"{p.name} must not be priority"
+
+
+def test_intervention_patterns_do_not_match_normal_output():
+    """False-positive guard: routine command output that mentions config /
+    network words must NOT trigger the wake-up. Patterns are tuned for
+    diagnostic phrases, not casual mentions."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+
+    m = PatternMatcher(DEFAULT_PATTERNS)
+    benign = (
+        "Reading configuration from /etc/foo.conf\n"
+        "Connected to host successfully\n"
+        "Authentication succeeded\n"
+        "Found 3 commands matching the pattern\n"
+    )
+    hits = m.scan(benign)
+    intervention = {"needs_config", "auth_required", "service_unavailable"}
+    triggered = [h.name for h in hits if h.name in intervention]
+    assert triggered == [], f"false positive on benign output: {triggered}"
+
+
 def test_matcher_non_priority_hits_have_priority_false():
     """yn_prompt is non-priority — it doesn't bypass settling, just wakes
     the agent up to attend to a waiting prompt."""
