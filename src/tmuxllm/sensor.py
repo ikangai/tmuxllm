@@ -228,6 +228,16 @@ class RegexScanner:
     min_interval_s: float = 0.1
     _last_scan_ts: float = field(init=False, default=0.0)
     _matcher: PatternMatcher = field(init=False)
+    # Last scan's hit fingerprints (pattern name → sample text) so we
+    # can emit only on edge transitions: a hit that wasn't in the
+    # previous scan, OR a hit whose sample text changed (e.g. a fresh
+    # error line scrolled into view). Without this, a sticky pattern
+    # like "fatal: unable to use my own hostname" left in pane scroll-
+    # back fires PATTERN_MATCH on every scan (up to 10 Hz), interrupt
+    # gets set every time, and wait_for_settling never completes —
+    # the agent hangs forever between decisions despite the pane
+    # being functionally idle.
+    _prev_hits: dict[str, str] = field(init=False, default_factory=dict)
 
     def __post_init__(self) -> None:
         self._matcher = PatternMatcher(self.patterns)
@@ -241,7 +251,14 @@ class RegexScanner:
         self._last_scan_ts = mono
         ts = time.time()
         text = await self.capture()
-        for h in self._matcher.scan(text):
+        hits = self._matcher.scan(text)
+        new_fingerprints: dict[str, str] = {h.name: h.sample for h in hits}
+        for h in hits:
+            # Suppress an emit when the same pattern name with the same
+            # sample fired in the previous scan — the pane hasn't
+            # changed in a way the LLM hasn't already seen.
+            if self._prev_hits.get(h.name) == h.sample:
+                continue
             self.on_event(
                 Event(
                     ts=ts,
@@ -257,3 +274,4 @@ class RegexScanner:
                     },
                 )
             )
+        self._prev_hits = new_fingerprints

@@ -505,6 +505,109 @@ async def test_regex_pass_propagates_priority_to_event_payload():
     assert match_event.payload.get("priority") is True
 
 
+async def test_regex_pass_does_not_re_emit_for_unchanged_match():
+    """Real-use bug: a sticky pattern in pane scrollback (e.g. postfix's
+    'fatal: unable to use my own hostname') was firing PATTERN_MATCH on
+    every scan at up to 10 Hz, which set the interrupt every time and
+    starved wait_for_settling — the agent hung indefinitely between
+    decisions despite the pane being functionally idle.
+
+    Edge-trigger semantics: emit on a NEW hit (pattern wasn't matching
+    last scan, or matches different text now), suppress on identical
+    repeats."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    events: list = []
+
+    async def fake_capture() -> str:
+        return "fatal: unable to use my own hostname"
+
+    scanner = RegexScanner(
+        DEFAULT_PATTERNS,
+        capture=fake_capture,
+        on_event=events.append,
+        min_interval_s=0.0,  # disable debounce so we can run multiple scans tightly
+    )
+    await scanner.scan_once()
+    await scanner.scan_once()
+    await scanner.scan_once()
+    await scanner.scan_once()
+
+    fatal_events = [e for e in events if e.payload.get("name") == "fatal"]
+    assert len(fatal_events) == 1, (
+        f"sticky pattern should fire exactly once across repeated scans; "
+        f"got {len(fatal_events)} events"
+    )
+
+
+async def test_regex_pass_re_emits_when_sample_changes():
+    """If the matched line changes (e.g. a fresh error scrolled into
+    view), the scanner should emit a new event — that's a real
+    transition the LLM hasn't seen yet."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    events: list = []
+    captures = iter(
+        [
+            "error: first failure",
+            "error: first failure",  # unchanged → no new event
+            "error: second failure",  # different sample → new event
+        ],
+    )
+
+    async def fake_capture() -> str:
+        return next(captures)
+
+    scanner = RegexScanner(
+        DEFAULT_PATTERNS,
+        capture=fake_capture,
+        on_event=events.append,
+        min_interval_s=0.0,
+    )
+    await scanner.scan_once()
+    await scanner.scan_once()
+    await scanner.scan_once()
+
+    err_events = [e for e in events if e.payload.get("name") == "error"]
+    assert len(err_events) == 2, "should emit on first appearance + on sample change"
+    assert "first" in err_events[0].payload["sample"]
+    assert "second" in err_events[1].payload["sample"]
+
+
+async def test_regex_pass_re_emits_after_pattern_clears_and_returns():
+    """If the pattern disappears from the pane and returns later, that's
+    a fresh transition — emit again."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    events: list = []
+    captures = iter(
+        [
+            "error: boom",
+            "all clear",  # pattern disappears
+            "error: boom",  # same text, but absent in between → fresh transition
+        ],
+    )
+
+    async def fake_capture() -> str:
+        return next(captures)
+
+    scanner = RegexScanner(
+        DEFAULT_PATTERNS,
+        capture=fake_capture,
+        on_event=events.append,
+        min_interval_s=0.0,
+    )
+    await scanner.scan_once()
+    await scanner.scan_once()
+    await scanner.scan_once()
+
+    err_events = [e for e in events if e.payload.get("name") == "error"]
+    assert len(err_events) == 2, "absent → present transitions must re-emit"
+
+
 async def test_regex_pass_non_priority_events_have_priority_false():
     from tmuxllm.classifier import DEFAULT_PATTERNS
     from tmuxllm.sensor import RegexScanner
