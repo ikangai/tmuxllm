@@ -1,0 +1,11 @@
+model: lm_studio/qwen3.6-35b-a3b-configi-mlx
+context_window: 32768
+tool_use_native: true
+prompt_caching: false
+settling_window_ms: 800
+layer2_max_events: 16
+layer2_max_age_s: 30
+snapshot_scrollback_lines: 120
+api_base: http://localhost:1234/v1
+tool_dialect: openai
+max_tokens: 1500

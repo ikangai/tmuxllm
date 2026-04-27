@@ -1,0 +1,18 @@
+model: openrouter/google/gemini-3.1-flash-lite-preview
+context_window: 1048576
+tool_use_native: true
+prompt_caching: false
+settling_window_ms: 300
+layer2_max_events: 64
+layer2_max_age_s: 60
+snapshot_scrollback_lines: 200
+api_base: https://openrouter.ai/api/v1
+api_key_env: OPENROUTER_API_KEY
+tool_dialect: openai
+max_tokens: 1500
+# Both Google upstreams (AI Studio + Vertex) currently healthy at ~99%
+# uptime with native tool support. Prefer AI Studio first for slightly
+# better stream behaviour; Google Vertex is the fallback.
+provider_order:
+  - Google AI Studio
+  - Google

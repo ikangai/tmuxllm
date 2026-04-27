@@ -4,6 +4,7 @@
 `AgentResult(status="error", summary="insufficient credits: ...")`
 instead of letting a LiteLLM stack trace propagate to the caller.
 """
+
 from __future__ import annotations
 
 import pytest
@@ -17,9 +18,9 @@ def test_is_credit_error_matches_openrouter_402():
     """OpenRouter wraps 402 in `OpenrouterException - {"error":{"message":
     "This request requires more credits..."}}`. Detector recognises it."""
     exc = Exception(
-        'litellm.APIError: APIError: OpenrouterException - '
+        "litellm.APIError: APIError: OpenrouterException - "
         '{"error":{"message":"This request requires more credits, or fewer '
-        'max_tokens. You requested up to 65536 tokens, but can only afford '
+        "max_tokens. You requested up to 65536 tokens, but can only afford "
         '9256."}}',
     )
     assert _is_credit_error(exc)
@@ -106,7 +107,10 @@ async def test_litellm_client_passes_through_non_credit_errors(monkeypatch):
 
 @pytest.mark.tmux
 async def test_run_agent_returns_clean_status_on_credit_error(
-    short_tmp, tmux_server, pane_id, monkeypatch,
+    short_tmp,
+    tmux_server,
+    pane_id,
+    monkeypatch,
 ):
     """`run_agent` must translate a `CreditError` raised by the LLM stream
     into `AgentResult(status="error", summary="insufficient credits: ...")`
@@ -115,9 +119,11 @@ async def test_run_agent_returns_clean_status_on_credit_error(
     user can act on it (top up, raise key limit, etc.)."""
     from tmuxllm import agent as agent_mod
     from tmuxllm.agent import AgentConfig, run_agent
-    from tmuxllm.providers import list_bundled_profiles
 
-    profile_name = next(iter(list_bundled_profiles()))
+    # Pin a LiteLLM-routed profile: this test monkeypatches LiteLLMClient, so
+    # the profile must not be one of the `claude-cli/...`-model profiles
+    # (which route through ClaudeCLIClient and bypass the patch).
+    profile_name = "claude-opus"
 
     class _CreditFailureLLM:
         """Fake LiteLLMClient that raises CreditError on first stream call."""

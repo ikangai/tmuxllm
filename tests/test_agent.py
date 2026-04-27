@@ -1,4 +1,5 @@
 """Agent-level concerns that don't fit neatly into a lower-layer module test."""
+
 from __future__ import annotations
 
 import pytest
@@ -32,7 +33,11 @@ def test_default_system_prompt_describes_tool_usage():
 
 @pytest.mark.tmux
 async def test_run_agent_threads_usage_through_state_log_and_stderr(
-    short_tmp, tmux_server, pane_id, monkeypatch, capsys,
+    short_tmp,
+    tmux_server,
+    pane_id,
+    monkeypatch,
+    capsys,
 ):
     """End-to-end token-spend telemetry: one run must populate the session
     log's decision record with usage, AND print a summary line to stderr
@@ -46,9 +51,11 @@ async def test_run_agent_threads_usage_through_state_log_and_stderr(
 
     from tmuxllm.agent import AgentConfig, run_agent
     from tmuxllm.llm import UsageStats
-    from tmuxllm.providers import list_bundled_profiles
 
-    profile_name = next(iter(list_bundled_profiles()))
+    # Pin a LiteLLM-routed profile: this test monkeypatches LiteLLMClient, so
+    # the profile must not be one of the `claude-cli/...`-model profiles
+    # (which route through ClaudeCLIClient and bypass the patch).
+    profile_name = "claude-opus"
 
     from tmuxllm import agent as agent_mod
 
@@ -65,7 +72,9 @@ async def test_run_agent_threads_usage_through_state_log_and_stderr(
             yield {
                 "type": "usage",
                 "usage": UsageStats(
-                    input_tokens=120, output_tokens=25, cache_read_tokens=80,
+                    input_tokens=120,
+                    output_tokens=25,
+                    cache_read_tokens=80,
                 ),
             }
 
@@ -83,11 +92,7 @@ async def test_run_agent_threads_usage_through_state_log_and_stderr(
     await run_agent(cfg)
 
     # (1) SessionLogger decision record carries usage sub-dict with our numbers.
-    records = [
-        json.loads(line)
-        for line in log_path.read_text().splitlines()
-        if line.strip()
-    ]
+    records = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
     decisions = [r for r in records if r["type"] == "decision"]
     assert decisions, "expected at least one decision record"
     assert decisions[0]["data"]["usage"] == {
@@ -103,8 +108,8 @@ async def test_run_agent_threads_usage_through_state_log_and_stderr(
     stderr = capsys.readouterr().err
     assert "tokens" in stderr.lower()
     assert "120" in stderr  # input_tokens
-    assert "25" in stderr   # output_tokens
-    assert "80" in stderr   # cache_read_tokens
+    assert "25" in stderr  # output_tokens
+    assert "80" in stderr  # cache_read_tokens
 
 
 def test_default_system_prompt_explains_compressed_scrollback_marker():
@@ -129,6 +134,13 @@ def test_default_system_prompt_biases_toward_shell_native_ipc():
     assert any(p in prompt for p in ("mkfifo", "fifo", "named pipe"))
     # At least one wrapper-only family flagged as discouraged so the LLM
     # knows the partition, not just the preferred half.
-    assert any(p in prompt for p in (
-        "posix mq", "message queue", "shared memory", "mmap", "semaphore",
-    ))
+    assert any(
+        p in prompt
+        for p in (
+            "posix mq",
+            "message queue",
+            "shared memory",
+            "mmap",
+            "semaphore",
+        )
+    )

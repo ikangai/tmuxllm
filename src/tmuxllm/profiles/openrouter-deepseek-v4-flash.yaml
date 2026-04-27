@@ -1,0 +1,18 @@
+model: openrouter/deepseek/deepseek-v4-flash
+context_window: 128000
+tool_use_native: true
+prompt_caching: false
+settling_window_ms: 300
+layer2_max_events: 64
+layer2_max_age_s: 60
+snapshot_scrollback_lines: 200
+api_base: https://openrouter.ai/api/v1
+api_key_env: OPENROUTER_API_KEY
+tool_dialect: openai
+max_tokens: 1500
+# DeepInfra rate-limits non-BYOK keys aggressively for v4-flash; prefer
+# the official DeepSeek upstream first, fall back to DeepInfra. Both
+# support tool-use; SiliconFlow and Novita don't, so they're excluded.
+provider_order:
+  - DeepSeek
+  - DeepInfra
