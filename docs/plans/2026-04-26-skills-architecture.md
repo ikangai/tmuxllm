@@ -1364,6 +1364,118 @@ The analogy stops being decorative and becomes a structural constraint:
 
 Each form has a Unix counterpart with the same role and calling convention. This is a known-good shape with decades of evidence.
 
+### Composition: skills are commands, commands compose
+
+The most important consequence of substrate purity. The whole thesis lands or doesn't land based on whether composition feels natural — and the commitment is that composition isn't a tmuxllm feature, it's a property tmuxllm *inherits* by being substrate-native.
+
+**Starting position.** A skill is invocable as `tmuxllm skill <name>` with structured inputs and outputs. By construction it's a Unix command: argv, stdin, stdout, stderr, exit code. Every existing Unix mechanism for composing commands applies to skills unchanged. We get decades of composition machinery for free.
+
+This means "how do I compose skills?" doesn't have one answer — it has the same dozen answers Unix has for composing anything. Which is right depends on what's being composed.
+
+**1. Pipes — the bread and butter.** Linear data flow:
+
+```sh
+tmuxllm skill pdf/extract-text --input report.pdf | \
+tmuxllm skill text/summarize --max-words 200 | \
+tmuxllm skill editorial/format-bullets > summary.md
+```
+
+The discipline that makes this work: skills default to text-on-stdout for human reading and offer `--json` for structured output. Same `git status` vs. `git status --porcelain` convention. Pairs naturally with Unix transformations:
+
+```sh
+tmuxllm skill datadog/list-incidents --since 7d --json | \
+jq '.[] | select(.severity > 5)' | \
+tmuxllm skill slack/post --channel ops
+```
+
+`jq` mid-pipeline is doing real work — skills and Unix tools compose as equal participants. Nothing tmuxllm-specific needed.
+
+**2. Shell scripts — when pipes aren't enough.** Branching, parallelism, shared state, multiple consumers, error handling. A weekly-ops-report.sh might gather data from three sources concurrently with `&` and `wait`, dump intermediate artifacts to `$(mktemp -d)`, fan out to email + slack, and `trap "rm -rf …" EXIT` to clean up. Standard Unix patterns. The script itself becomes a candidate to *be* a skill: wrap it in `skills/ops/weekly-report/scripts/run.sh`, write a SKILL.md, now the whole composition is invocable as `tmuxllm skill ops/weekly-report`. **Composition becomes capability.**
+
+**3. Skill-calling-skill — the recursive case.** A skill's `scripts/` can invoke other skills:
+
+```sh
+incidents=$(tmuxllm skill datadog/list-incidents --since 7d --json)
+tmuxllm skill editorial/draft-section --topic "Notable incidents" --data "$incidents"
+```
+
+When `editorial/draft-section` is improved, every skill that calls it benefits. Same compounding property as a Unix library — every program linking against `libc` benefits when `libc` is fixed.
+
+**4. Streaming via stdin/stdout.** For data too big to materialize:
+
+```sh
+tmuxllm skill log/tail --file /var/log/nginx/access.log --follow | \
+tmuxllm skill log/parse-nginx --json | \
+tmuxllm skill alerts/threshold --rate-per-minute 100 --pattern '5xx'
+```
+
+Concurrent processes, shell-mediated buffering, SIGPIPE on shutdown. Skills don't try to be smart about their I/O — they read, process, write. Composition is the user's problem, not the skill's.
+
+**5. xargs / parallel.** Apply a skill to many inputs:
+
+```sh
+ls *.pdf | parallel 'tmuxllm skill pdf/summarize --input {} --output {.}.summary.md'
+```
+
+`parallel` doesn't care it's `tmuxllm skill` rather than `wc` — to it, just a command.
+
+**6. Process substitution.** Multiple "files" without intermediate disk writes:
+
+```sh
+diff <(tmuxllm skill report/generate --period last-week) \
+     <(tmuxllm skill report/generate --period this-week)
+```
+
+Bash-specific (not POSIX), widely available. Useful for diff-driven workflows.
+
+**7. Make.** Dependency-based composition, incremental rebuild:
+
+```makefile
+report.md: incidents.json deploys.json
+	tmuxllm skill ops/synthesize-report --incidents $< --deploys $(word 2,$^) > $@
+
+incidents.json:
+	tmuxllm skill datadog/list-incidents --since 7d --json > $@
+```
+
+`make report` runs the chain; only regenerates files whose inputs changed. Phase 5's spawn-agent + spawn-archetype don't need any of this, but Phase 6's audit/staleness work might.
+
+**8. Interactive composition.** REPL-style, the user composes at the prompt:
+
+```sh
+$ tmuxllm skill pdf/extract-text --input report.pdf > /tmp/text.md
+$ wc -l /tmp/text.md
+$ tmuxllm skill text/summarize < /tmp/text.md > /tmp/summary.md
+$ less /tmp/summary.md
+```
+
+No agent framework supports this as well as the shell does, because no agent framework treats its capabilities as commands.
+
+**9. The conversational layer composes too.** When the user types `tmuxllm "summarize last week's incidents and post to ops"`, dispatch internally composes multiple skills. Same composition, just with the LLM picking which skills go in the pipeline. The conversational and explicit-composition layers do the same thing at different abstraction levels.
+
+#### Honest tradeoffs
+
+- **Token cost stacks across deeply-composed pipelines.** N LLM-mediated skills = N LLM calls. Mitigation: most skills in a composition aren't LLM-mediated — they're shell tools, transformations, file ops. A well-designed composition has many cheap deterministic steps and few expensive LLM steps. The 8.4× win on the codebase-trio reform was exactly this principle in microcosm.
+- **Error propagation through pipes is shell-flavored.** Exit codes and SIGPIPE work; semantic-error detection is the skill's job. A skill that produces syntactically-valid-but-semantically-wrong output will silently poison downstream consumers. Skills must validate inputs, fail loudly on malformed data, and produce structured errors. Standard Unix discipline.
+- **Shared state requires explicit handling.** Pipes are stateless. Sessions, auth tokens, cached results need temp files, env vars, or named pipes. Frameworks that hide this from you are more ergonomic for stateful work; the tradeoff is giving up substrate transparency.
+
+#### The composition commitment
+
+For every skill we ship and every skill we accept into the library:
+
+- **Each skill is a Unix command** with proper conventions: argv, stdin, stdout, stderr, exit codes, `--json` mode where appropriate, idempotent where possible.
+- **Composition happens at three levels** that all use the same primitives: pipeline (linear, immediate), shell script (branching, parallel, complex), conversational (LLM-mediated dispatch).
+- **Skills can call other skills** via `tmuxllm skill <name>` from their own scripts. Same compositional patterns.
+- **External Unix tools are first-class composition partners.** Don't reinvent `jq`, `awk`, `make`, `parallel`, `xargs`, `diff`, `grep`. Use them.
+
+The load-bearing claim: composition isn't something tmuxllm provides; it's something tmuxllm inherits by being substrate-native. If composition felt different from Unix composition, we'd have built a framework. By making it identical to Unix composition, we built something that's part of Unix rather than next to it.
+
+#### Implications for Phase 5
+
+The composition commitment shapes how Phase 5's archetype skills are designed. A `spawn-archetype` for `email` doesn't define a closed "email composition language" — it identifies the right CLI tools (`mutt`, `himalaya`, `gmail-cli`) and writes a persona that names those tools as the agent's primary surface. The archetype's value is *which CLIs to use*, not a custom composition layer over them.
+
+Likewise: `system/spawn-agent` doesn't bake in agent-creation as a privileged operation. It's a normal skill that happens to invoke `tmuxllm spawn` (a normal CLI verb). When a user wants to script "spawn N agents in a loop", they do so with `for` and `tmuxllm skill system/spawn-agent` — same pattern as scripting any other Unix command.
+
 ### Phase 2 implementation order
 
 Replaces the original sketch's order. Builds bottom-up so each piece has something concrete to call:
