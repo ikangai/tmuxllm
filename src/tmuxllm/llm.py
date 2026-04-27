@@ -1,4 +1,5 @@
 """LiteLLM streaming client and canonical ToolCall shape used across Reasoner/Dispatcher."""
+
 from __future__ import annotations
 
 import json
@@ -27,12 +28,12 @@ class CreditError(RuntimeError):
 # provider's original diagnostic JSON, so substring matching is robust
 # enough for the canonical "we ran out of money" cases.
 _CREDIT_ERROR_NEEDLES: tuple[str, ...] = (
-    "requires more credits",        # OpenRouter
-    "credit balance is too low",    # Anthropic
+    "requires more credits",  # OpenRouter
+    "credit balance is too low",  # Anthropic
     "exceeded your current quota",  # OpenAI / OpenAI-compat quota
-    "402 payment required",         # generic HTTP 402
-    "insufficient credits",         # generic
-    "insufficient_quota",           # OpenAI error code
+    "402 payment required",  # generic HTTP 402
+    "insufficient credits",  # generic
+    "insufficient_quota",  # OpenAI error code
 )
 
 
@@ -123,13 +124,12 @@ class UsageStats:
         Prefers Anthropic-native field names; falls back to OpenAI-compat.
         """
         input_toks = _coerce_int(usage, "input_tokens") or _coerce_int(usage, "prompt_tokens")
-        output_toks = (
-            _coerce_int(usage, "output_tokens") or _coerce_int(usage, "completion_tokens")
-        )
+        output_toks = _coerce_int(usage, "output_tokens") or _coerce_int(usage, "completion_tokens")
         cache_read = _coerce_int(usage, "cache_read_input_tokens")
         if not cache_read:
             details = (
-                usage.get("prompt_tokens_details") if isinstance(usage, dict)
+                usage.get("prompt_tokens_details")
+                if isinstance(usage, dict)
                 else getattr(usage, "prompt_tokens_details", None)
             )
             if details is not None:
@@ -177,7 +177,9 @@ def _to_openai_tools(tools: list[dict]) -> list[dict]:
 
 
 def _update_tool_state(
-    delta: object, tool_name: str | None, tool_args_buf: str,
+    delta: object,
+    tool_name: str | None,
+    tool_args_buf: str,
 ) -> tuple[str | None, str]:
     """Absorb a delta's tool_calls into accumulators and return the updated pair."""
     for tc in getattr(delta, "tool_calls", None) or []:
@@ -196,7 +198,10 @@ class LLMStream(Protocol):
     """Duck-type contract: an object that streams dict chunks for a tool-use call."""
 
     def stream(
-        self, *, messages: list[dict], tools: list[dict],
+        self,
+        *,
+        messages: list[dict],
+        tools: list[dict],
     ) -> AsyncIterator[dict[str, Any]]:
         """Yield normalized dict chunks (text_delta, tool_use) for one LLM completion."""
         ...
@@ -212,9 +217,15 @@ class LiteLLMClient:
     timeout_s: float | None = None
     tool_dialect: str = "anthropic"
     max_tokens: int | None = None
+    # Forwarded to OpenRouter as `extra_body={"provider": {"order": [...], ...}}`
+    # — see Profile.provider_order. `None` = no preference.
+    provider_order: list[str] | None = None
 
     async def stream(
-        self, *, messages: list[dict], tools: list[dict],
+        self,
+        *,
+        messages: list[dict],
+        tools: list[dict],
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream one completion, yielding `text_delta` and `tool_use` dicts."""
         # Import inside the method so importing this module doesn't require litellm
@@ -244,6 +255,16 @@ class LiteLLMClient:
             kwargs["timeout"] = self.timeout_s
         if self.max_tokens is not None:
             kwargs["max_tokens"] = self.max_tokens
+        if self.provider_order:
+            # OpenRouter routes by provider preference. `allow_fallbacks=True`
+            # so a 429 on the preferred upstream falls back to the next one
+            # rather than failing the whole call.
+            kwargs["extra_body"] = {
+                "provider": {
+                    "order": self.provider_order,
+                    "allow_fallbacks": True,
+                },
+            }
 
         try:
             resp = await litellm.acompletion(**kwargs)

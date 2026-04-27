@@ -34,6 +34,14 @@ class Profile:
     # it. `None` disables the fallback — deterministic compaction only.
     haiku_fallback_model: str | None = None
     haiku_fallback_trigger_chars: int = 8_000
+    # OpenRouter provider routing — ordered list of upstream provider names
+    # (e.g. ["DeepSeek", "DeepInfra"]). Forwarded as
+    # `extra_body={"provider": {"order": [...], "allow_fallbacks": true}}`
+    # on every LiteLLM call. Only meaningful for OpenRouter-targeted
+    # profiles; ignored when api_base isn't OpenRouter. Use this when one
+    # upstream is rate-limiting your key (e.g., DeepInfra throttling
+    # without BYOK) and you want to prefer another. `None` = no preference.
+    provider_order: list[str] | None = None
 
 
 def load_profile(path: str | Path) -> Profile:

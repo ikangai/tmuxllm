@@ -62,6 +62,19 @@ TOOL_SCHEMAS: list[dict] = [
         },
     },
     {
+        "name": "send_line",
+        "description": (
+            "Type literal characters AND press Enter in one call. "
+            "Equivalent to send_text + send_key('Enter'); useful when you "
+            "want to execute a shell command in one tool call rather than two."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    },
+    {
         "name": "send_signal",
         "description": (
             "Send a Unix signal to the foreground process group. "

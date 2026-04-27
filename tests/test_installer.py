@@ -37,6 +37,70 @@ async def test_install_creates_socket_parent_dir(tmux_server, pane_id, tmp_path)
     assert (tmp_path / "nested" / "dirs").is_dir()
 
 
+async def test_normalise_pane_shell_sends_init_then_enter(monkeypatch):
+    """`_normalise_pane_shell` types one line of init and presses Enter.
+
+    The init disables bracketed-paste mode (bash readline + zsh ZLE) and
+    zsh autosuggestions when present; trailing `clear` cleans the pane.
+    Without a `bind …` followed by Enter, multi-line `send-keys -l`
+    payloads (e.g. heredocs) corrupt — see plan doc §"author-skill
+    runtime bug, 2026-04-27".
+    """
+    from tmuxllm import installer
+
+    sent_keys: list[str] = []
+    sent_named: list[str] = []
+
+    class _StubTmux:
+        async def send_keys(self, pane, text):
+            sent_keys.append(text)
+
+        async def send_named_key(self, pane, key):
+            sent_named.append(key)
+
+    await installer._normalise_pane_shell(_StubTmux(), "%0")
+    assert len(sent_keys) == 1
+    init = sent_keys[0]
+    assert "enable-bracketed-paste off" in init
+    assert "zle_bracketed_paste" in init
+    assert "_zsh_autosuggest_disable" in init
+    assert init.rstrip().endswith("clear")
+    assert sent_named == ["Enter"]
+
+
+@pytest.mark.tmux
+async def test_install_runs_pane_normalisation_after_hooks(
+    tmux_server,
+    pane_id,
+    tmp_path,
+):
+    """`install_pane_hooks` runs `_normalise_pane_shell` so every agent
+    pane starts with bracketed paste disabled.
+
+    Verified by sending a heredoc through `send-keys -l` after install
+    and checking the output file gets written. (Pre-fix, the file would
+    be empty or contain garbled content under contended runtime state.)
+    """
+    t = TmuxClient(socket=tmux_server)
+    socket_path = tmp_path / "agent.sock"
+    await install_pane_hooks(t, pane_id, socket_path=str(socket_path))
+
+    # Wait for the init to complete (the shell needs a moment to process
+    # `bind`+`clear`). Then write a heredoc and verify the file lands.
+    import asyncio
+
+    await asyncio.sleep(0.4)
+    out = tmp_path / "heredoc-out.txt"
+    heredoc = f'cat <<EOF > "{out}"\nalpha\nbeta\ngamma\nEOF\n'
+    await t.send_keys(pane_id, heredoc)
+    await t.send_named_key(pane_id, "Enter")
+    await asyncio.sleep(0.5)
+
+    assert out.exists(), f"heredoc did not produce file at {out}"
+    content = out.read_text().splitlines()
+    assert content == ["alpha", "beta", "gamma"], f"unexpected content: {content!r}"
+
+
 def test_build_hook_cmd_survives_single_quote_in_path():
     """Generated tmux command must be shell-safe even when the path contains single quotes."""
     import subprocess

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 import time
@@ -10,8 +11,10 @@ from pathlib import Path
 
 from .compactor import BackgroundCompactor, Summariser, make_haiku_summariser
 from .dispatcher import Dispatcher, DispatchResult, TmuxPaneExecutor
+from .gates import wait_for_settling
 from .installer import install_pane_hooks
-from .llm import CreditError, LiteLLMClient, UsageStats
+from .llm import CreditError, LiteLLMClient, LLMStream, UsageStats
+from .llm_claude_cli import ClaudeCLIClient
 from .payload import ActionRecord, build_rich_payload
 from .pipeline import PipelineRunner
 from .providers import load_profile, resolve_profile
@@ -25,7 +28,11 @@ _DEFAULT_SYSTEM_PROMPT = (
     "characters (this does NOT submit). Use send_key to press a named key "
     "like Enter (submit), Escape (cancel), Tab/Up/Down/PageUp/F-keys (TUI "
     "navigation). Typical shell command: send_text('ls -la'), then "
-    "send_key('Enter'). Use send_signal to interrupt a running foreground "
+    "send_key('Enter'). Or, equivalently, send_line('ls -la') in one tool "
+    "call — same result, fewer chances to forget the Enter. Prefer "
+    "send_line for one-shot shell commands; reserve send_text+send_key "
+    "for cases where you need to type without submitting (TUIs, multi-line "
+    "input). Use send_signal to interrupt a running foreground "
     "process. Use wait when the pane is mid-task. Use observe to re-check "
     "without doing anything. Use done when the goal is reached or is clearly "
     "unreachable, with exit_status='success' or 'failure' and a short summary."
@@ -64,9 +71,7 @@ def _default_session_log_path() -> Path:
     """
     state_home = os.environ.get("XDG_STATE_HOME")
     base = (
-        Path(state_home) / "tmuxllm"
-        if state_home
-        else Path.home() / ".local" / "state" / "tmuxllm"
+        Path(state_home) / "tmuxllm" if state_home else Path.home() / ".local" / "state" / "tmuxllm"
     )
     stamp = time.strftime("%Y%m%dT%H%M%S")
     token = f"{os.getpid()}-{int(time.monotonic() * 1000) & 0xFFFF:04x}"
@@ -142,14 +147,23 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
     await install_pane_hooks(t, cfg.pane, socket_path=cfg.socket_path)
     pipeline = PipelineRunner(tmux=t, pane=cfg.pane, state=state, socket_path=cfg.socket_path)
 
-    api_key_env = profile.api_key_env or "ANTHROPIC_API_KEY"
-    llm = LiteLLMClient(
-        model=profile.model,
-        api_base=profile.api_base,
-        api_key=os.environ.get(api_key_env),
-        tool_dialect=profile.tool_dialect,
-        max_tokens=profile.max_tokens,
-    )
+    # Profile-driven LLM client selection: `claude-cli/<alias>` shells out to
+    # the Claude Code CLI (`claude -p`) instead of going through LiteLLM.
+    # Useful for users on a Pro/Max OAuth subscription who want quota-flat
+    # billing instead of per-token API charges.
+    llm: LLMStream
+    if profile.model.startswith("claude-cli/"):
+        llm = ClaudeCLIClient(model=profile.model.removeprefix("claude-cli/"))
+    else:
+        api_key_env = profile.api_key_env or "ANTHROPIC_API_KEY"
+        llm = LiteLLMClient(
+            model=profile.model,
+            api_base=profile.api_base,
+            api_key=os.environ.get(api_key_env),
+            tool_dialect=profile.tool_dialect,
+            max_tokens=profile.max_tokens,
+            provider_order=profile.provider_order,
+        )
 
     action_history: list[ActionRecord] = []
 
@@ -221,6 +235,21 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
         if dr is DispatchResult.DONE:
             result["summary"] = decision.tool_call.args.get("summary", "")
             result["status"] = decision.tool_call.args.get("exit_status", "error")
+            # Done-time settle: before the agent loop terminates, wait
+            # for one settling-window of pane quiet so any in-flight
+            # shell input from previous decisions (heredocs, multi-line
+            # writes, slow `&&` chains) has a chance to finish before
+            # we tear down the pipeline. Documented in
+            # docs/plans/2026-04-26-skills-architecture.md §"Second
+            # exercise of `system/author-skill`". Only catches the
+            # narrow same-shell race; foreground-subprocess interleaving
+            # (sub-agent invocations) is a separate, bigger architectural
+            # issue noted in the same section.
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    wait_for_settling(state.interrupt, profile.settling_window_ms / 1000),
+                    timeout=profile.settling_window_ms / 1000 * 4,
+                )
 
     try:
         async with asyncio.TaskGroup() as tg:

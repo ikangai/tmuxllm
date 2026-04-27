@@ -3,7 +3,28 @@ from tmuxllm.tools import NAMED_KEYS, TOOL_SCHEMAS
 
 def test_tool_schema_shape():
     names = {t["name"] for t in TOOL_SCHEMAS}
-    assert names == {"send_text", "send_key", "send_signal", "wait", "observe", "done"}
+    assert names == {
+        "send_text",
+        "send_key",
+        "send_line",
+        "send_signal",
+        "wait",
+        "observe",
+        "done",
+    }
+
+
+def test_send_line_requires_text():
+    """send_line is type+Enter atomic; takes the same `text` arg as send_text.
+
+    Exists for smaller models that consistently forget to follow send_text
+    with send_key('Enter'); see plan doc §"Run 4 / minimax-m2.7" finding
+    on the explicit-Enter dialect being a model-quality discriminator.
+    """
+    send_line = next(t for t in TOOL_SCHEMAS if t["name"] == "send_line")
+    assert send_line["input_schema"]["required"] == ["text"]
+    assert "text" in send_line["input_schema"]["properties"]
+    assert send_line["input_schema"]["properties"]["text"]["type"] == "string"
 
 
 def test_each_tool_has_required_fields():

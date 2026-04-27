@@ -27,6 +27,7 @@ class DispatchResult(Enum):
 class PaneExecutor(Protocol):
     async def send_text(self, text: str) -> None: ...
     async def send_key(self, key: str) -> None: ...
+    async def send_line(self, text: str) -> None: ...
     async def send_signal(self, sig: str) -> None: ...
 
 
@@ -61,6 +62,9 @@ class Dispatcher:
                         return DispatchResult.UNKNOWN_TOOL
                     await self.executor.send_key(key)
                     return DispatchResult.EXECUTED
+                case "send_line":
+                    await self.executor.send_line(tc.args["text"])
+                    return DispatchResult.EXECUTED
                 case "send_signal":
                     await self.executor.send_signal(tc.args["signal"])
                     return DispatchResult.EXECUTED
@@ -88,6 +92,16 @@ class TmuxPaneExecutor:
     send_key: named tmux keys (Enter, Escape, arrows, F1-F12, ...). Routes
     through `tmux send-keys` without `-l` so names are interpreted.
 
+    send_line: type `text` AND press Enter atomically. Convenience for
+    smaller models that consistently forget the follow-up Enter and end
+    up with their input sitting unsubmitted in the readline buffer
+    (observed across gpt-oss-20b, qwen3.6-35b-a3b, minimax-m2.7 in the
+    skill-authoring exercises documented in the skills-architecture plan
+    doc). Sonnet / Gemini Flash Lite don't strictly need this — they
+    can compose send_text + send_key Enter — but having it as a single
+    primitive removes a class of "forgot Enter" failures without
+    changing the dispatch semantics for models that work either way.
+
     send_signal: reads the tty's foreground process group (tpgid) via `ps`.
     If it's still the shell's own pid, there's nothing running to interrupt;
     otherwise killpg(tpgid, signum) targets the foreground pgroup only,
@@ -106,6 +120,16 @@ class TmuxPaneExecutor:
 
     async def send_key(self, key: str) -> None:
         await self.tmux.send_named_key(self.pane, key)
+
+    async def send_line(self, text: str) -> None:
+        # Atomic type+Enter. Empty text is allowed — it submits a blank
+        # line, equivalent to pressing Enter at a prompt (mirrors what a
+        # human typing into a terminal would do). Implementation is just
+        # send_text followed by send_key Enter; the value is in the
+        # single-tool-call shape the LLM emits.
+        if text:
+            await self.tmux.send_keys(self.pane, text)
+        await self.tmux.send_named_key(self.pane, "Enter")
 
     async def _read_tpgid(self, tty: str) -> int:
         proc = await asyncio.create_subprocess_exec(

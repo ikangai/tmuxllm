@@ -20,6 +20,9 @@ class StubExec:
     async def send_key(self, key: str) -> None:
         self.calls.append(("key", key))
 
+    async def send_line(self, text: str) -> None:
+        self.calls.append(("line", text))
+
     async def send_signal(self, sig: str) -> None:
         self.calls.append(("sig", sig))
 
@@ -171,6 +174,42 @@ async def test_dispatcher_stale_done_returns_stale_not_done():
     assert result is DispatchResult.STALE
 
 
+async def test_dispatcher_routes_send_line():
+    """send_line dispatches to executor.send_line atomically (text + Enter).
+
+    The dispatcher passes the text through; the executor decides how the
+    type+Enter atomicity is realised. Confirms the wiring without
+    asserting on the underlying tmux send-keys sequence.
+    """
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    stub = StubExec()
+    d = Dispatcher(state=state, executor=stub)
+
+    decision = Decision(
+        tool_call=FakeToolCall("send_line", {"text": "echo hello"}),
+        reasoning_epoch=state.epoch,
+    )
+    rv = await d.submit(decision)
+    assert rv is DispatchResult.EXECUTED
+    assert stub.calls == [("line", "echo hello")]
+
+
+async def test_dispatcher_send_line_missing_arg_returns_unknown_tool():
+    state = AgentState()
+    state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
+    stub = StubExec()
+    d = Dispatcher(state=state, executor=stub)
+
+    decision = Decision(
+        tool_call=FakeToolCall("send_line", {}),
+        reasoning_epoch=state.epoch,
+    )
+    rv = await d.submit(decision)
+    assert rv is DispatchResult.UNKNOWN_TOOL
+    assert stub.calls == []
+
+
 async def test_dispatcher_send_text_missing_arg_returns_unknown_tool():
     """Malformed tool args (missing `text`) must not crash the loop."""
     state = AgentState()
@@ -253,6 +292,30 @@ async def test_tmux_executor_send_text_then_enter_runs_command(tmux_server, pane
         return "dispatched" in text
 
     await _poll_until(saw_output, timeout=2.0)
+
+
+@pytest.mark.tmux
+async def test_tmux_executor_send_line_types_and_submits_atomically(
+    tmux_server,
+    pane_id,
+    tmp_path,
+):
+    """send_line types text AND presses Enter — one tool call, command runs.
+
+    Equivalent end-state to send_text + send_key(Enter) but emitted as a
+    single tool call so smaller models can't emit the type-without-Enter
+    half. Verified by writing a sentinel file and checking the file
+    landed.
+    """
+    sentinel = tmp_path / "send_line_sentinel.txt"
+    t = TmuxClient(socket=tmux_server)
+    exe = TmuxPaneExecutor(tmux=t, pane=pane_id, shell_pid=await t.pane_pid(pane_id))
+    await exe.send_line(f"echo SENT > {sentinel}")
+
+    async def file_landed():
+        return sentinel.exists() and sentinel.read_text().strip() == "SENT"
+
+    await _poll_until(file_landed, timeout=2.0)
 
 
 @pytest.mark.tmux
