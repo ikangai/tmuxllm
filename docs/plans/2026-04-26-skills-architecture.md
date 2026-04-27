@@ -1933,6 +1933,47 @@ XDG_RUNTIME_DIR is the Linux convention for ephemeral per-user state; the fallba
 - inotify wait: polling at 100ms is good enough for human-perceptible workloads. inotify (Linux) / kqueue (macOS) would shave latency but adds OS-specific code paths.
 - Authentication: `signal_inbox` writes to a FIFO under the user's own runtime dir; per-user privacy boundary is the OS's job. No cross-user agents.
 
+### Phase 4 soak — findings (2026-04-27)
+
+Real-workload soak: spawn an agent, ask it to download a YouTube transcript, summarise it, build an interactive HTML page. The infrastructure stayed up; the workload exposed four issues, three of which are architectural rather than implementation bugs.
+
+**Outcome.** First task ran 8.6 minutes on `openrouter-sonnet`, downloaded a 49 KB transcript, wrote `fetch_transcript.py` and `summary.md`, then crashed at the LLM layer with an OpenRouter rate-limit (`Prompt tokens limit exceeded: 25973 > 12654`). Second task on the same persistent agent failed in 2 seconds with the rate-limit *before any work happened*. Third task on a fresh agent failed immediately with `insufficient credits` — the prior runs had drained the OpenRouter key.
+
+**Finding 1: persistent agents need pane discipline.** *(Architectural, the most important.)*
+
+Each task is a fresh `tmuxllm --pane <pane>` process — fresh LLM conversation, no carry-over reasoning. **But the observation payload is built from the pane's accumulated state.** scrollback + pane_log retain everything any prior task printed. A 49 KB transcript that the first task `cat`-ed into the pane is still visible to the *next* task's first observation, so the new task's very first LLM call carries 30 KB of irrelevant context — and bills against per-key rate limits before producing any decisions.
+
+The supervisor model assumed pane state would be modest (working directory, env vars, brief command outputs). Long content (transcripts, log dumps, file bodies) breaks that assumption. Implication for Phase 5 archetype design and the bundled AGENTS.md persona:
+
+- **Long content lives in files referenced by path, not in the pane.** Agents should write helpers that do file I/O and print only brief status (line counts, byte counts, "OK", file paths). They should never `cat` files larger than a few hundred bytes.
+- **Per-task pane reset is worth considering.** An archetype could `clear` the pane between tasks (and possibly truncate `pane_log`) to bound observation size. Loses session-spanning context — for many archetypes (calendar, code-review) that's fine.
+- **Add a payload-size warning.** When `current_observation.scrollback + pane_log` exceeds a threshold, surface a `pane_bloat_warning` field telling the LLM the same way `repetition_warning` does.
+
+This is now the load-bearing precondition for Phase 5's archetype design.
+
+**Finding 2: rate-limit / credit errors wipe the work record.** When `_default_runner` gets a non-JSON crash from tmuxllm (rate-limit raised in the LLM layer aborts the agent loop before it can emit its envelope), the supervisor synthesises a fresh `{status: error, decisions: 0, tokens: 0}` envelope. The 8 minutes of successful decisions in the first run had real artifacts on disk but the result envelope shows `decisions=0`. The supervisor should peek at any structured tail in stderr / preserved state before zeroing the metrics. Or at minimum a `partial_work: true` flag with a count of files written under the workspace.
+
+**Finding 3: heredoc corruption recurs on large content via tmux send-keys.** The first run's `summary.md` had interleaved fragments:
+
+> "It influenced an entire gBrand's iconic publiogBrand's iconic publication served as a tool catalog and philospractical toolsBrand's iconic publication served…"
+
+Same family as the bug we fixed in `_normalise_pane_shell` (commit history pre-Phase-2). The fix runs at install time and per-task `install_pane_hooks` re-runs it — but for *long* heredoc bodies, something is still corrupting. Hypothesis: the second `cat > summary.md <<EOF` after the first attempt collided with whatever state the inner bash was in mid-task. **Fix direction:** stop relying on type-into-pane heredocs for content > ~1 KB. Provide a sanctioned helper pattern — write content to a per-task temp file via stdin redirection from a Python helper script, or have the agent base64-decode a payload via a single short pipe rather than a multi-line heredoc.
+
+**Finding 4: real persistent-agent workloads are expensive.** Three runs, ~$1-2 of OpenRouter credit consumed, no demo output produced. Cost was driven by the pane-bloat issue (Finding 1) — every LLM call shipped huge observation payloads. Mitigation: prompt caching (already enabled on `openrouter-sonnet`) + the pane discipline above + smaller `max_tokens` on profiles used for service-style tasks.
+
+### Phase 4 soak — net assessment
+
+The Phase 4 infrastructure (spawn / send / wait / kill, supervisor loop, atomic envelopes) **worked correctly throughout.** Spawn succeeded, kill cleaned up, the FIFO + inbox/outbox round-trips landed every time. Three task runs produced three result envelopes; none of the failures were in the IPC layer.
+
+What did fail was the *agent loop* under pressure from a workload it wasn't shaped for. Phase 5 needs to take Findings 1-3 seriously before adding more skill machinery on top.
+
+**Phase 5 changes triggered by the soak:**
+
+1. **Pane discipline becomes a Phase 5 piece** — bundle a per-archetype AGENTS.md template that explicitly forbids `cat` on long files and prescribes file-helpers + brief status output.
+2. **Add `pane_bloat_warning` to the observation payload** — same shape as the existing `repetition_warning`. Threshold based on `len(scrollback) + len(pane_log)`.
+3. **Add a `partial_work` flag to result envelopes** — when the supervisor synthesises an error envelope, scan the agent's workspace for files modified since task start and report their count.
+4. **Heredoc corruption needs root-cause work, not workaround.** Bumped to a separate ticket: instrument the pane log during a heredoc-heavy run to see exactly when the corruption begins and what the inner shell's state is.
+
 ---
 
 ## Phase 5: Full Recursion (Skills Creating Agents)
