@@ -28,6 +28,23 @@ def test_parse_skill_extracts_frontmatter(tmp_path):
     assert "Body content here" in spec.body
 
 
+def test_parse_skill_tolerates_unknown_frontmatter_keys(tmp_path):
+    """Unknown frontmatter keys (e.g. the historical `class:` field) don't raise.
+
+    Skills carry informational metadata that no tooling branches on — keeping
+    parse permissive avoids breaking older bundled skills when the schema
+    evolves.
+    """
+    skill_dir = tmp_path / "extra"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: extra\ndescription: t\nclass: workflow\nauthor: alice\n---\nbody",
+    )
+    spec = parse_skill(skill_dir)
+    assert spec.name == "extra"
+    assert spec.description == "t"
+
+
 def test_parse_skill_missing_frontmatter_raises(tmp_path):
     """SKILL.md without frontmatter raises ValueError — schema is mandatory."""
     skill_dir = tmp_path / "broken-skill"
@@ -70,3 +87,61 @@ def test_discover_skills_user_dir_overrides_bundled(tmp_path):
     skills = discover_skills([bundled, user])
     by_name = {s.name: s for s in skills}
     assert by_name["shared"].description == "user override"
+
+
+def test_discover_skills_walks_namespaces(tmp_path):
+    """Directories without SKILL.md are namespaces — recurse to find skills.
+
+    A skill name like `system/author-skill` maps to a nested directory
+    layout `<root>/system/author-skill/SKILL.md`. The intermediate
+    `system/` dir has no SKILL.md and must not be treated as a (broken)
+    skill.
+    """
+    ns = tmp_path / "system"
+    ns.mkdir()
+    skill_dir = ns / "author-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: system/author-skill\ndescription: bootstrap\n---\nbody",
+    )
+    # Sibling skill at top level — both must be discovered.
+    flat = tmp_path / "flat-skill"
+    flat.mkdir()
+    (flat / "SKILL.md").write_text("---\nname: flat-skill\ndescription: t\n---")
+
+    skills = discover_skills([tmp_path])
+    by_name = {s.name: s for s in skills}
+    assert "system/author-skill" in by_name
+    assert by_name["system/author-skill"].description == "bootstrap"
+    assert "flat-skill" in by_name
+
+
+def test_discover_skills_does_not_recurse_into_skill_subdirs(tmp_path):
+    """Once a directory is identified as a skill (has SKILL.md), do not
+    descend into its `roles/`, `scripts/`, `references/` subdirectories
+    looking for nested skills — those are skill-internal files."""
+    skill = tmp_path / "outer"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: outer\ndescription: t\n---")
+    # A `roles/` subdir with what looks like a nested SKILL.md must NOT be
+    # discovered as a separate skill.
+    roles = skill / "roles"
+    roles.mkdir()
+    (roles / "SKILL.md").write_text(
+        "---\nname: outer/roles/critic\ndescription: should not appear\n---",
+    )
+
+    skills = discover_skills([tmp_path])
+    names = {s.name for s in skills}
+    assert names == {"outer"}
+
+
+def test_discover_skills_deeply_nested_namespaces(tmp_path):
+    """Multi-level namespacing: `email/clients/mutt/send` is reachable."""
+    leaf = tmp_path / "email" / "clients" / "mutt" / "send"
+    leaf.mkdir(parents=True)
+    (leaf / "SKILL.md").write_text(
+        "---\nname: email/clients/mutt/send\ndescription: t\n---",
+    )
+    skills = discover_skills([tmp_path])
+    assert {s.name for s in skills} == {"email/clients/mutt/send"}

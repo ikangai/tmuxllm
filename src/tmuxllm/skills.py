@@ -6,9 +6,10 @@ The substrate is shell + filesystem — skills are portable across hosts
 without framework lock-in.
 
 See docs/plans/2026-04-26-skills-architecture.md for the architectural
-thesis: skills are the load-bearing primitive at every layer of the
-tmuxllm stack (tool wrapping, workflow execution, agent creation, skill
-creation itself).
+thesis: skills are procedures composed on the shell substrate. The plan
+doc's "Phase 1 verification gate — result and reframe" explains the
+amortization frame (cost(exercise) < cost(bootstrap)) that replaces the
+earlier per-class multiplier criteria.
 """
 
 from __future__ import annotations
@@ -38,7 +39,9 @@ def parse_skill(skill_dir: Path) -> SkillSpec:
 
     Raises ValueError if SKILL.md lacks YAML frontmatter — the schema is
     mandatory. Skills are a contract; agents and humans rely on the
-    metadata being well-formed.
+    metadata being well-formed. Unknown frontmatter keys (including the
+    historical `class:` field) are tolerated — they're informational and
+    no tooling branches on them.
     """
     md = (skill_dir / "SKILL.md").read_text()
     m = _FRONTMATTER_RE.match(md)
@@ -56,22 +59,45 @@ def parse_skill(skill_dir: Path) -> SkillSpec:
     )
 
 
+def _walk_skill_roots(root: Path) -> list[Path]:
+    """Yield every subtree directory under `root` that contains a SKILL.md.
+
+    Walk semantics:
+      - A directory with SKILL.md is a skill — yield it; do NOT descend
+        further (its subdirectories are scripts/refs/roles).
+      - A directory without SKILL.md is a namespace — recurse into its
+        children looking for skills below.
+
+    This lets skill names contain slashes (e.g. `system/author-skill`)
+    that map to nested directories on disk: `system/` is a namespace,
+    `system/author-skill/` is the skill leaf.
+    """
+    found: list[Path] = []
+    if not root.exists() or not root.is_dir():
+        return found
+    for child in sorted(root.iterdir()):
+        if not child.is_dir():
+            continue
+        if (child / "SKILL.md").exists():
+            found.append(child)
+            continue
+        found.extend(_walk_skill_roots(child))
+    return found
+
+
 def discover_skills(dirs: list[Path]) -> list[SkillSpec]:
     """Discover every skill across the given directories.
 
-    Pass [bundled, user] so user-installed skills shadow bundled ones on
-    name conflict. Missing dirs are silently skipped (a fresh install has
-    no user dir yet).
+    Pass [bundled, user, project] so project-local skills shadow user
+    skills shadow bundled ones on name conflict. Missing dirs are silently
+    skipped (a fresh install has no user/project dir yet).
+
+    Within each root, the discovery walks subtrees: a directory is a skill
+    iff it contains SKILL.md, otherwise it's a namespace and we recurse.
     """
     by_name: dict[str, SkillSpec] = {}
     for d in dirs:
-        if not d.exists():
-            continue
-        for child in sorted(d.iterdir()):
-            if not child.is_dir():
-                continue
-            if not (child / "SKILL.md").exists():
-                continue
-            spec = parse_skill(child)
+        for skill_dir in _walk_skill_roots(d):
+            spec = parse_skill(skill_dir)
             by_name[spec.name] = spec
     return list(by_name.values())

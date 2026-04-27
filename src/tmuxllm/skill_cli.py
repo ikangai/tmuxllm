@@ -14,17 +14,22 @@ from .skills import discover_skills
 
 
 def _skill_dirs() -> list[Path]:
-    """[bundled, user] skill dirs in discovery order.
+    """Discovery roots, lowest-precedence first (later dirs win on name conflict).
 
-    `TMUXLLM_SKILLS_DIR` overrides both for testing.
+    Order: bundled (in-package) → user (`$XDG_DATA_HOME/tmuxllm/skills/`) →
+    project-local (`./.tmuxllm/skills/` relative to cwd). Project-local
+    skills shadow user skills, which shadow bundled.
+
+    `TMUXLLM_SKILLS_DIR` overrides all three (test isolation).
     """
     override = os.environ.get("TMUXLLM_SKILLS_DIR")
     if override:
         return [Path(override)]
     bundled = Path(__file__).parent / "skills"
-    xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
-    user = Path(xdg) / "tmuxllm" / "skills"
-    return [bundled, user]
+    xdg_data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    user = Path(xdg_data) / "tmuxllm" / "skills"
+    project = Path.cwd() / ".tmuxllm" / "skills"
+    return [bundled, user, project]
 
 
 def _cmd_list() -> int:
@@ -45,6 +50,55 @@ def _cmd_read(name: str) -> int:
             return 0
     print(f"tmuxllm-skill: no such skill: {name}", file=sys.stderr)
     return 1
+
+
+def _user_library_dir() -> Path:
+    """The user-level skill library: `$XDG_DATA_HOME/tmuxllm/skills/`."""
+    xdg_data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(xdg_data) / "tmuxllm" / "skills"
+
+
+def _staging_dir() -> Path:
+    """Draft staging: `$XDG_STATE_HOME/tmuxllm/skill-staging/`.
+
+    Drafts live here while being authored / refined. They move to the
+    user library after a successful first run. See `system/author-skill`.
+    """
+    xdg_state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(xdg_state) / "tmuxllm" / "skill-staging"
+
+
+def _project_library_dir() -> Path:
+    """Project-local library, relative to cwd: `./.tmuxllm/skills/`."""
+    return Path.cwd() / ".tmuxllm" / "skills"
+
+
+def _cmd_init(*, project: bool) -> int:
+    """Idempotently create the directory tree for skill authoring.
+
+    Creates the user library (`$XDG_DATA_HOME/tmuxllm/skills/`) and the
+    draft staging directory (`$XDG_STATE_HOME/tmuxllm/skill-staging/`).
+    With `--project`, also creates `./.tmuxllm/skills/` in the current
+    working directory.
+
+    Safe to re-run: existing directories are reported as `exists` rather
+    than recreated. Does not touch `skill-history.jsonl` — that file is
+    created lazily by the first commit from `system/author-skill`.
+    """
+    targets: list[tuple[str, Path]] = [
+        ("user library", _user_library_dir()),
+        ("staging", _staging_dir()),
+    ]
+    if project:
+        targets.append(("project library", _project_library_dir()))
+
+    width = max(len(label) for label, _ in targets)
+    for label, path in targets:
+        existed = path.exists()
+        path.mkdir(parents=True, exist_ok=True)
+        status = "exists" if existed else "created"
+        print(f"[init] {label:<{width}}  {path}  {status}")
+    return 0
 
 
 def _cmd_run(name: str, args: list[str], *, dry_run: bool) -> int:
@@ -92,6 +146,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print what would happen without executing.",
     )
+    p_init = subs.add_parser(
+        "init",
+        help="Create the user library + staging directory tree (idempotent).",
+    )
+    p_init.add_argument(
+        "--project",
+        action="store_true",
+        help="Also create ./.tmuxllm/skills/ relative to cwd.",
+    )
     args = p.parse_args(argv)
 
     if args.cmd == "list":
@@ -100,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_read(args.name)
     if args.cmd == "run":
         return _cmd_run(args.name, args.args, dry_run=args.dry_run)
+    if args.cmd == "init":
+        return _cmd_init(project=args.project)
     print(
         f"tmuxllm-skill: subcommand '{args.cmd}' not yet implemented",
         file=sys.stderr,
