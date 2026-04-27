@@ -4,6 +4,7 @@ Pure-logic tests for `compress_scrollback_against_pane_log` + the ANSI-aware
 comparison helper. No tmux fixtures needed — the mechanism is a stateless
 byte-suffix check after normalising the raw pipe-pane log.
 """
+
 from __future__ import annotations
 
 import json
@@ -13,6 +14,7 @@ import pytest
 
 from tmuxllm.payload import (
     MIN_COMPRESSIBLE_OVERLAP_CHARS,
+    ActionRecord,
     _strip_pane_log_for_compare,
     build_rich_payload,
     compress_scrollback_against_pane_log,
@@ -133,7 +135,8 @@ class TestCompressScrollbackAgainstPaneLog:
         """Marker must reference pane_log by its payload path so a model
         that hits the marker mid-reasoning knows exactly where to look."""
         out = compress_scrollback_against_pane_log(
-            "X" * 500, "P\x1b[K" + "X" * 500,
+            "X" * 500,
+            "P\x1b[K" + "X" * 500,
         )
         assert "pane_log" in out
 
@@ -241,7 +244,9 @@ async def test_build_rich_payload_no_pane_log_is_no_op(tmp_path):
 
 @pytest.mark.tmux
 async def test_build_rich_payload_real_tmux_does_not_crash_with_compression(
-    tmux_server, pane_id, tmp_path,
+    tmux_server,
+    pane_id,
+    tmp_path,
 ):
     """Real-tmux smoke test: build_rich_payload completes, the payload
     round-trips through JSON, and pane_log stays raw. Whether compression
@@ -267,3 +272,91 @@ async def test_build_rich_payload_real_tmux_does_not_crash_with_compression(
     json.dumps(payload)  # must round-trip
     assert isinstance(payload["current_observation"]["scrollback"], str)
     assert isinstance(payload["current_observation"]["pane_log"], str)
+
+
+# --- Repetition warning ---
+
+
+async def test_build_rich_payload_emits_repetition_warning(tmp_path):
+    """When the LLM mashes the same tool call repeatedly, the payload
+    should surface a `repetition_warning` field naming the pattern.
+    Real-use trigger: gemini-flash-lite hit `man mail`, entered the
+    pager, sent send_key(key='q') seven times in a row trying to
+    escape — exactly the kind of behavioral loop a derived warning
+    nudges the model to break out of."""
+    pane_log_file = tmp_path / "pane.log"
+    pane_log_file.write_text("idle pane\n")
+    stub = _StubTmuxWithPaneLog(
+        pane_log_path=pane_log_file,
+        scrollback_text="prompt $ ",
+        visible_text="prompt $ ",
+    )
+    history = [
+        ActionRecord(ts=1.0, epoch=1, tool="send_key", args={"key": "q"}),
+        ActionRecord(ts=2.0, epoch=2, tool="send_key", args={"key": "q"}),
+        ActionRecord(ts=3.0, epoch=3, tool="send_key", args={"key": "q"}),
+    ]
+    payload = await build_rich_payload(
+        tmux=stub,  # type: ignore[arg-type]
+        pane="%0",
+        state=AgentState(),
+        action_history=history,
+        goal="exit the pager",
+    )
+    assert "repetition_warning" in payload
+    warning = payload["repetition_warning"]
+    assert "send_key" in warning
+    assert "q" in warning
+    # Suggests escape paths.
+    assert "done()" in warning
+
+
+async def test_build_rich_payload_no_warning_for_diverse_actions(tmp_path):
+    """Legitimate exploration (different commands) must not trigger the
+    warning — false positives would teach the LLM to ignore the field."""
+    pane_log_file = tmp_path / "pane.log"
+    pane_log_file.write_text("idle\n")
+    stub = _StubTmuxWithPaneLog(
+        pane_log_path=pane_log_file,
+        scrollback_text="$ ",
+        visible_text="$ ",
+    )
+    history = [
+        ActionRecord(ts=1.0, epoch=1, tool="send_line", args={"text": "ls"}),
+        ActionRecord(ts=2.0, epoch=2, tool="send_line", args={"text": "pwd"}),
+        ActionRecord(ts=3.0, epoch=3, tool="send_line", args={"text": "whoami"}),
+        ActionRecord(ts=4.0, epoch=4, tool="send_line", args={"text": "date"}),
+    ]
+    payload = await build_rich_payload(
+        tmux=stub,  # type: ignore[arg-type]
+        pane="%0",
+        state=AgentState(),
+        action_history=history,
+        goal="explore",
+    )
+    assert "repetition_warning" not in payload
+
+
+async def test_build_rich_payload_no_warning_below_threshold(tmp_path):
+    """Two repeats isn't enough — sometimes a retry is genuine. The
+    threshold is tuned so legitimate retries don't fire but a confused
+    loop (5 of 5 the same call) does."""
+    pane_log_file = tmp_path / "pane.log"
+    pane_log_file.write_text("idle\n")
+    stub = _StubTmuxWithPaneLog(
+        pane_log_path=pane_log_file,
+        scrollback_text="$ ",
+        visible_text="$ ",
+    )
+    history = [
+        ActionRecord(ts=1.0, epoch=1, tool="send_key", args={"key": "Enter"}),
+        ActionRecord(ts=2.0, epoch=2, tool="send_key", args={"key": "Enter"}),
+    ]
+    payload = await build_rich_payload(
+        tmux=stub,  # type: ignore[arg-type]
+        pane="%0",
+        state=AgentState(),
+        action_history=history,
+        goal="x",
+    )
+    assert "repetition_warning" not in payload

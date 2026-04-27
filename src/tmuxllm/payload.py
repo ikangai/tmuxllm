@@ -72,7 +72,7 @@ def compress_scrollback_against_pane_log(scrollback: str, pane_log: str) -> str:
     # the whole 64 KB when we only need the last `len(scrollback)` chars
     # of the comparison domain. We strip a generously sized tail so control
     # sequences crossing the boundary don't split mid-escape.
-    stripped_tail = _strip_pane_log_for_compare(pane_log[-(len(scrollback) * 2 + 64):])
+    stripped_tail = _strip_pane_log_for_compare(pane_log[-(len(scrollback) * 2 + 64) :])
     if len(scrollback) > len(stripped_tail):
         return scrollback  # scrollback reaches further back than pane_log
     if not stripped_tail.endswith(scrollback):
@@ -108,6 +108,52 @@ class ActionRecord:
     epoch: int
     tool: str
     args: dict[str, Any]
+
+
+# Threshold for the repetition warning. Triggered when the same
+# (tool, args) tuple appears at least this many times in the last
+# `_REPETITION_WINDOW` actions. Picked so legitimate retries (e.g.
+# typing characters of a heredoc) don't trigger but a confused
+# behavioral loop (LLM mashing 'q' against an unrecognised pane
+# state) does. Real-use trigger: gemini-flash-lite hit `man mail`,
+# entered the pager, sent `q` 7+ times in a row trying to escape.
+_REPETITION_THRESHOLD = 3
+_REPETITION_WINDOW = 5
+
+
+def _detect_repetition(action_history: list[ActionRecord]) -> str | None:
+    """Surface a warning when the LLM is mashing the same tool call.
+
+    Returns a human-readable string if the same (tool, args) appeared
+    >=_REPETITION_THRESHOLD times in the last _REPETITION_WINDOW
+    actions. Returns None otherwise (most of the time).
+
+    The signal already exists implicitly in `action_history`, but
+    smaller models miss it. Surfacing a derived field that names the
+    pattern explicitly nudges the LLM to break out of the loop —
+    'try a fundamentally different approach (done() to bail, send_signal,
+    or a different command)'."""
+    if len(action_history) < _REPETITION_THRESHOLD:
+        return None
+    recent = action_history[-_REPETITION_WINDOW:]
+    counts: dict[tuple[str, str], int] = {}
+    for a in recent:
+        # Hash by tool + JSON-serialised args. sort_keys for stable
+        # comparison across dict insertion-order quirks.
+        key = (a.tool, json.dumps(a.args, sort_keys=True))
+        counts[key] = counts.get(key, 0) + 1
+    (top_tool, top_args), top_count = max(counts.items(), key=lambda kv: kv[1])
+    if top_count < _REPETITION_THRESHOLD:
+        return None
+    return (
+        f"REPETITION WARNING: tool call `{top_tool}({top_args})` has fired "
+        f"{top_count} times in your last {len(recent)} actions with no "
+        f"apparent progress. The pane is not responding to this approach. "
+        f"Try a fundamentally different action: call `done()` to bail with "
+        f"a failure summary, send a signal (SIGINT/SIGTERM) if a process is "
+        f"stuck, or try a different command path entirely. Repeating the "
+        f"same call again will not help."
+    )
 
 
 async def build_rich_payload(
@@ -183,6 +229,9 @@ async def build_rich_payload(
             for a in action_history[-5:]
         ],
     }
+    repetition = _detect_repetition(action_history)
+    if repetition is not None:
+        payload["repetition_warning"] = repetition
 
     # Guard the LiteLLM boundary: the payload must be JSON-serialisable.
     try:
