@@ -1,14 +1,53 @@
 ---
 name: codebase-trio
-description: Three-agent codebase journal (writer/critic/editor) producing one entry per invocation
+description: Two-agent codebase journal (writer + reviewer) over a deterministically pre-computed context bundle
 ---
 
-# Codebase Trio
+# Codebase Trio (reformed 2026-04-27)
 
-Three `tmuxllm --json` agents — writer, technical critic, editor — coordinating
-via FIFOs and shared files to produce one journal entry about a codebase.
-Linear handoff: writer drafts a finding, critic validates claims with
-`grep` / `git log`, editor synthesizes the final note.
+Produces one journal entry about a codebase via:
+
+1. **Phase 0 — context bundle** (deterministic shell, no LLM):
+   `prepare_context.sh` emits `$WS/context.md` with the file tree, last
+   30 commits, last 5 commit diffs, function/class definitions across
+   `src/`, pattern grep over concurrency / caching / IPC / TODO / design-doc
+   markers, and a LOC summary. ~7K tokens.
+
+2. **Phase 1 — writer agent**: reads the bundle, picks ONE non-obvious
+   thing, drafts a ~200-word note to `$WS/draft.md`. Signals reviewer
+   via `$WS/wr2rv` FIFO.
+
+3. **Phase 2 — reviewer agent**: blocks on the FIFO; reads the bundle
+   plus the writer's draft; validates every substantive claim; writes
+   the final entry to `$WS/final.md`. Combines the original critic and
+   editor into one LLM conversation — no second handoff.
+
+The skill name still says "trio" because the bundled-context phase
+functionally substitutes for the third role: pre-computed deterministic
+work used to be done redundantly by all three agents; now it's done
+once, by the shell, before any LLM runs.
+
+## Why the reform
+
+The original three-agent design (writer → critic → editor with two
+FIFO handoffs and live codebase exploration via every agent) was
+**anti-amortizing** — exercising the skill cost ~2× more than letting
+a single tmuxllm agent figure out the journal task from scratch.
+
+Diagnosis (in `docs/plans/2026-04-26-skills-architecture.md` §"Phase 1
+verification gate — result and reframe"):
+
+- Three agents pay the system-prompt + tool-def setup tax three times,
+  with no cross-process cache benefit.
+- Each handoff serialised context that was free in-conversation.
+- Phase rigidity (no editor ↔ writer back-and-forth) prevented the
+  multi-agent design from buying anything beyond what one agent does.
+- Specialisation was prompt-shaped, not capability-shaped: all three
+  agents had identical tool surfaces (the tmuxllm reasoner).
+
+The reform moves deterministic plumbing into shell, collapses the two
+LLM personas with no capability difference (critic + editor) into one,
+and keeps a single FIFO handoff (the irreducible synchronisation).
 
 ## Run
 

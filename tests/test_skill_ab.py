@@ -98,6 +98,41 @@ def test_run_with_skill_reads_result_json(tmp_path, monkeypatch):
     assert r.output_tokens == 22
 
 
+def test_run_with_skill_reads_pretty_printed_result_json(tmp_path, monkeypatch):
+    """`jq` without -c emits multi-line JSON; the harness must still parse it."""
+    skill_dir = tmp_path / "pretty-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("---\nname: pretty-skill\ndescription: t\n---")
+    run_sh = skill_dir / "run.sh"
+    run_sh.write_text(
+        "#!/bin/bash\n"
+        'cat > "$WS/result.json" <<EOF\n'
+        "{\n"
+        '  "status": "success",\n'
+        '  "summary": "multi-line",\n'
+        '  "decisions": 13,\n'
+        '  "tokens": {\n'
+        '    "input_tokens": 500,\n'
+        '    "output_tokens": 50,\n'
+        '    "cache_read_tokens": 0,\n'
+        '    "cache_creation_tokens": 0\n'
+        "  }\n"
+        "}\n"
+        "EOF\n",
+    )
+    run_sh.chmod(0o755)
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", str(tmp_path))
+
+    ws = tmp_path / "ws-pretty"
+    ws.mkdir()
+    r = _run_with_skill("pretty-skill", ws=str(ws))
+    assert r.status == "success"
+    assert r.summary == "multi-line"
+    assert r.decisions == 13
+    assert r.input_tokens == 500
+    assert r.output_tokens == 50
+
+
 def test_main_pins_ws_for_both_arms(tmp_path, monkeypatch):
     """Both arms must receive a pinned WS env var (no asymmetry).
 

@@ -93,11 +93,19 @@ _TOKENS_RE = re.compile(
 
 
 def _safe_last_json(stdout: str) -> dict:
-    """Walk lines from the bottom; return the first parseable JSON object.
+    """Return a JSON object from `stdout`, or {} if none parseable.
 
-    Returns {} on no match. Tolerates empty stdout, non-JSON noise, and
-    trailing decorations after the JSON line.
+    Tries whole-content parse first (handles pretty-printed result.json
+    files), then falls back to walking lines bottom-up (handles tmuxllm
+    --json's single-line envelope tail with leading log decorations).
     """
+    try:
+        obj = json.loads(stdout)
+    except json.JSONDecodeError:
+        pass
+    else:
+        if isinstance(obj, dict):
+            return obj
     for line in reversed(stdout.splitlines()):
         line = line.strip()
         if not line:
