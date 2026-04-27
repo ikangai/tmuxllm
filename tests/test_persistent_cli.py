@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import shutil
-import sys
+import subprocess
 import time
 from pathlib import Path
 
@@ -190,24 +190,26 @@ def test_spawn_creates_dir_layout_and_starts_supervisor(
         lambda _cwd: ("test-socket", "%99"),
     )
 
-    # Fake Popen: returns a process-like object whose poll() initially
-    # returns None (running). The fixture writes a pid file on Popen
-    # init so is_supervisor_alive becomes true immediately.
-    started_args: list = []
+    # Fake the supervisor launch via the dedicated hook (cleaner than
+    # monkeypatching subprocess.Popen, which would also intercept
+    # subprocess.run's internal Popen for the tmux spawn).
+    started_calls: list = []
 
     class FakeProc:
-        def __init__(self, args, **kwargs):
-            started_args.append(args)
-            self.pid = os.getpid()  # pretend we're alive
-            self.returncode: int | None = None
+        def __init__(self, name):
+            self.pid = os.getpid()
+            self.returncode = None
             # Write the pid file as the real supervisor would on startup.
-            name = args[-1]
             p.pid_file(name).write_text(str(os.getpid()))
 
         def poll(self):
             return self.returncode
 
-    monkeypatch.setattr(pc.subprocess, "Popen", FakeProc)
+    def fake_launch(name, _log_path):
+        started_calls.append(name)
+        return FakeProc(name)
+
+    monkeypatch.setattr(pc, "_launch_supervisor", fake_launch)
 
     rc = pc.cmd_spawn("alpha", profile="openrouter-sonnet")
     assert rc == 0, capsys.readouterr().err
@@ -221,14 +223,8 @@ def test_spawn_creates_dir_layout_and_starts_supervisor(
     assert p.pane_file("alpha").read_text() == "%99"
     assert p.profile_file("alpha").read_text() == "openrouter-sonnet"
 
-    # Supervisor was launched with the right argv.
-    assert started_args, "Popen should have been called"
-    assert started_args[0] == [
-        sys.executable,
-        "-m",
-        "tmuxllm.persistent_supervisor",
-        "alpha",
-    ]
+    # Supervisor was launched with the right name.
+    assert started_calls == ["alpha"]
 
 
 # ---- main() dispatch + CLI shim integration ----
@@ -255,6 +251,86 @@ def test_cli_shim_routes_persistent_verbs(runtime_dir, monkeypatch, capsys):
 
 
 # ---- end-to-end against real tmux + real supervisor ----
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_spawn_pane_survives_inner_shell_exit(runtime_dir, monkeypatch):
+    """The persistent agent's pane must stay alive when its shell exits.
+
+    User flow: spawn → attach → user types `exit` (or shell crashes) →
+    pane is supposed to respawn a new shell automatically. Without this
+    behaviour, the supervisor outlives its pane and every send/wait
+    cycle fails with "no server running" — the bug we hit in real use.
+    """
+    name = "respawn-test"
+
+    # Stub supervisor via the dedicated launch hook — leaves the real
+    # subprocess.run alone for the tmux spawn we want to exercise.
+    class StubProc:
+        def __init__(self, name):
+            self.pid = os.getpid()
+            self.returncode = None
+            p.pid_file(name).write_text(str(os.getpid()))
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(pc, "_launch_supervisor", lambda n, _log: StubProc(n))
+
+    try:
+        assert pc.cmd_spawn(name, profile=None) == 0
+        socket = p.socket_file(name).read_text().strip()
+        pane = p.pane_file(name).read_text().strip()
+
+        # Sanity: pane exists.
+        list_panes = subprocess.run(
+            ["tmux", "-L", socket, "list-panes", "-t", "agent"],
+            capture_output=True, text=True, check=True,
+        )
+        assert pane in list_panes.stdout
+
+        # Send `exit` twice, simulating a user attaching and ending
+        # their shell session twice. Without the respawn loop, the
+        # first exit kills the session.
+        for _ in range(2):
+            subprocess.run(
+                ["tmux", "-L", socket, "send-keys", "-t", pane, "exit", "Enter"],
+                check=True,
+            )
+            time.sleep(0.3)
+
+        list_panes2 = subprocess.run(
+            ["tmux", "-L", socket, "list-panes", "-t", "agent"],
+            capture_output=True, text=True, check=False,
+        )
+        assert list_panes2.returncode == 0, "tmux session died — respawn loop is broken"
+        assert pane in list_panes2.stdout
+
+        # The respawned shell should accept commands.
+        subprocess.run(
+            ["tmux", "-L", socket, "send-keys", "-t", pane,
+             "echo SURVIVED_$$", "Enter"],
+            check=True,
+        )
+        time.sleep(0.3)
+        capture = subprocess.run(
+            ["tmux", "-L", socket, "capture-pane", "-t", pane, "-p"],
+            capture_output=True, text=True, check=True,
+        )
+        assert "SURVIVED_" in capture.stdout, (
+            f"respawned shell didn't accept commands. capture:\n{capture.stdout}"
+        )
+    finally:
+        socket_path = p.socket_file(name)
+        if socket_path.is_file():
+            sock = socket_path.read_text().strip()
+            subprocess.run(
+                ["tmux", "-L", sock, "kill-server"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        shutil.rmtree(p.agent_dir(name), ignore_errors=True)
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")

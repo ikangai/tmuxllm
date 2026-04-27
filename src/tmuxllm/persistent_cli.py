@@ -30,9 +30,47 @@ def _die(msg: str, code: int = 1) -> int:
     return code
 
 
+def _launch_supervisor(name: str, log_path: Path) -> subprocess.Popen:
+    """Spawn the supervisor as a detached child process.
+
+    Factored out from cmd_spawn so tests can fake the supervisor
+    without monkeypatching subprocess.Popen wholesale (which would
+    also intercept subprocess.run's internal Popen for the tmux
+    spawn).
+
+    `start_new_session=True` gives the supervisor its own session so
+    a SIGHUP to the calling shell doesn't kill it. Output goes to a
+    per-agent log file for postmortem.
+    """
+    log_fp = log_path.open("ab")
+    return subprocess.Popen(
+        [sys.executable, "-m", "tmuxllm.persistent_supervisor", name],
+        stdin=subprocess.DEVNULL,
+        stdout=log_fp,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+
 def _spawn_tmux_session(cwd: str) -> tuple[str, str]:
-    """Same primitive cli._spawn_session uses, duplicated here to avoid
-    a circular import. Returns (socket_name, pane_id)."""
+    """Spawn a persistent tmux session for an agent.
+
+    Returns (socket_name, pane_id).
+
+    The pane runs `while true; do bash -i; done` rather than a single
+    interactive shell. Reason: a persistent agent must survive the user
+    attaching and typing `exit`. With a plain shell, that exit kills the
+    pane → kills the session → kills the tmux server → the supervisor
+    is alive but its pane is gone, and every subsequent task fails with
+    "no server running". The respawn loop means the user can `exit` the
+    inner bash any number of times and the outer loop just spawns a
+    fresh interactive bash — pane stays up.
+
+    Differs from cli._spawn_session (used for one-shot agents) where
+    the pane's lifecycle matches the agent's lifecycle and there's no
+    user-attach-and-exit problem to defend against.
+    """
     socket = f"tmuxllm-agent-{uuid.uuid4().hex[:8]}"
     subprocess.run(
         [
@@ -51,6 +89,12 @@ def _spawn_tmux_session(cwd: str) -> tuple[str, str]:
             "120",
             "-y",
             "30",
+            # Outer shell runs the respawn loop; each iteration spawns
+            # an interactive bash for the supervisor (and the user, if
+            # attached) to drive.
+            "bash",
+            "-c",
+            "while true; do bash -i; done",
         ],
         check=True,
     )
@@ -101,19 +145,11 @@ def cmd_spawn(name: str, profile: str | None) -> int:
     if profile:
         p.profile_file(name).write_text(profile)
 
-    # Spawn the supervisor as a detached child. start_new_session=True
-    # gives it its own session so a SIGHUP to the spawn shell doesn't
-    # kill it. Output goes to a per-agent log file for postmortem.
+    # Spawn the supervisor as a detached child. Factored out so tests
+    # can fake just this call without hitting subprocess.Popen
+    # internals shared with subprocess.run.
     log_path = base / "supervisor.log"
-    log_fp = log_path.open("ab")
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "tmuxllm.persistent_supervisor", name],
-        stdin=subprocess.DEVNULL,
-        stdout=log_fp,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-        close_fds=True,
-    )
+    proc = _launch_supervisor(name, log_path)
 
     # Wait for the supervisor to come up. The is_supervisor_alive
     # check looks for pid file + live process — the supervisor writes
