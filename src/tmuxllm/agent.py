@@ -163,6 +163,7 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
             tool_dialect=profile.tool_dialect,
             max_tokens=profile.max_tokens,
             provider_order=profile.provider_order,
+            timeout_s=profile.request_timeout_s,
         )
 
     action_history: list[ActionRecord] = []

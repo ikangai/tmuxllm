@@ -42,6 +42,13 @@ class Profile:
     # upstream is rate-limiting your key (e.g., DeepInfra throttling
     # without BYOK) and you want to prefer another. `None` = no preference.
     provider_order: list[str] | None = None
+    # Per-LLM-call timeout in seconds. None disables timeout entirely
+    # (a wedged provider hangs the agent indefinitely — bad UX, hard
+    # to interrupt cleanly). 120s is a comfortable cap for routine
+    # agent decisions; long-form drafts may need more. Real-world
+    # incident: a single OpenRouter call hung indefinitely with no
+    # response, the agent counted heartbeat ticks forever.
+    request_timeout_s: float | None = 120.0
 
 
 def load_profile(path: str | Path) -> Profile:
