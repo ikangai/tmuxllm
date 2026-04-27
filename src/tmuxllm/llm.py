@@ -357,12 +357,34 @@ class LiteLLMClient:
                 },
             }
 
+        # Diagnostic: log entry into acompletion so we can tell whether
+        # a hang is in the request setup vs the chunk iteration. Only
+        # active when TMUXLLM_LLM_DEBUG is set, so it doesn't noise
+        # the normal CLI output.
+        import os as _os  # noqa: PLC0415
+        import sys as _sys  # noqa: PLC0415
+        import time as _time  # noqa: PLC0415
+
+        _debug = bool(_os.environ.get("TMUXLLM_LLM_DEBUG"))
+        if _debug:
+            _t0 = _time.monotonic()
+            print(
+                f"[llm:{self.model}] acompletion start",
+                file=_sys.stderr,
+                flush=True,
+            )
         try:
             resp = await litellm.acompletion(**kwargs)
         except Exception as exc:
             if _is_credit_error(exc):
                 raise CreditError(str(exc)) from exc
             raise
+        if _debug:
+            print(
+                f"[llm:{self.model}] acompletion returned in {_time.monotonic() - _t0:.2f}s",
+                file=_sys.stderr,
+                flush=True,
+            )
 
         # LiteLLM emits OpenAI-style streaming chunks even for Anthropic:
         # tool-call info arrives as `choices[0].delta.tool_calls[].function`
@@ -373,12 +395,29 @@ class LiteLLMClient:
         tool_name: str | None = None
         tool_args_buf = ""
 
+        _chunk_count = 0
+        if _debug:
+            print(
+                f"[llm:{self.model}] starting chunk iteration "
+                f"(chunk_timeout={self.stream_chunk_timeout_s}, "
+                f"total_timeout={self.stream_total_timeout_s})",
+                file=_sys.stderr,
+                flush=True,
+            )
         async for chunk in _iter_with_chunk_timeout(
             resp,
             self.stream_chunk_timeout_s,
             self.stream_total_timeout_s,
             label=f"llm:{self.model}",
         ):
+            if _debug:
+                _chunk_count += 1
+                print(
+                    f"[llm:{self.model}] chunk #{_chunk_count} at "
+                    f"{_time.monotonic() - _t0:.2f}s: {type(chunk).__name__}",
+                    file=_sys.stderr,
+                    flush=True,
+                )
             if isinstance(chunk, dict):
                 yield chunk
                 continue
@@ -412,10 +451,7 @@ class LiteLLMClient:
             # accumulated tool_name is the authoritative signal that a
             # tool call landed; the finish_reason just tells us the
             # model is done streaming arguments. Trust both.
-            if (
-                getattr(choice, "finish_reason", None) is not None
-                and tool_name is not None
-            ):
+            if getattr(choice, "finish_reason", None) is not None and tool_name is not None:
                 try:
                     parsed = json.loads(tool_args_buf) if tool_args_buf else {}
                 except json.JSONDecodeError:
