@@ -39,7 +39,7 @@ async def test_chunk_timeout_terminates_when_stream_hangs_after_response():
     received = []
     async for chunk in _iter_with_chunk_timeout(
         _seq_then_hang(["a", "b", "c"], hang_after=2),
-        timeout_s=0.1,
+        chunk_timeout_s=0.1,
     ):
         received.append(chunk)
     # Got the chunks that arrived before the hang; iteration ended
@@ -54,7 +54,7 @@ async def test_chunk_timeout_passes_full_stream_when_no_hang():
     received = []
     async for chunk in _iter_with_chunk_timeout(
         _natural_seq([1, 2, 3, 4]),
-        timeout_s=1.0,
+        chunk_timeout_s=1.0,
     ):
         received.append(chunk)
     assert received == [1, 2, 3, 4]
@@ -62,13 +62,38 @@ async def test_chunk_timeout_passes_full_stream_when_no_hang():
 
 @pytest.mark.asyncio
 async def test_chunk_timeout_none_disables():
-    """timeout_s=None must yield chunks without the asyncio.wait_for
+    """Both timeouts None must yield chunks without the asyncio.wait_for
     machinery — callers who know they'll never see this hang shape
     can skip the per-chunk wrapping cost."""
     received = []
     async for chunk in _iter_with_chunk_timeout(
         _natural_seq(["x", "y"]),
-        timeout_s=None,
+        chunk_timeout_s=None,
+        total_timeout_s=None,
     ):
         received.append(chunk)
     assert received == ["x", "y"]
+
+
+@pytest.mark.asyncio
+async def test_total_timeout_terminates_under_keepalive_chunks():
+    """The chunk-timeout sibling: a stream that emits a chunk fast
+    enough that the per-chunk timer never fires. The absolute total-
+    stream cap must catch it. This is exactly the failure mode
+    suspected when a real LLM call hung past the per-chunk timeout."""
+
+    async def keepalive_forever() -> AsyncIterator:
+        while True:
+            yield "keepalive"
+            await asyncio.sleep(0.05)
+
+    received = []
+    async for chunk in _iter_with_chunk_timeout(
+        keepalive_forever(),
+        chunk_timeout_s=1.0,
+        total_timeout_s=0.3,
+    ):
+        received.append(chunk)
+    # Got several keepalive chunks then bailed at the absolute cap.
+    assert received, "should have received at least one chunk"
+    assert all(c == "keepalive" for c in received)

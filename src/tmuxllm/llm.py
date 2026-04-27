@@ -14,35 +14,73 @@ if TYPE_CHECKING:
 
 async def _iter_with_chunk_timeout(
     stream: AsyncIterable[Any],
-    timeout_s: float | None,
+    chunk_timeout_s: float | None,
+    total_timeout_s: float | None = None,
+    *,
+    label: str = "stream",
 ) -> AsyncIterator[Any]:
-    """Yield chunks from `stream`, ending the iteration if the gap
-    between chunks exceeds `timeout_s` seconds.
+    """Yield chunks from `stream` with two safety nets.
 
-    Defends against streaming providers that complete their response
-    on the upstream side but fail to close the local async iterator —
-    LiteLLM holds the connection open waiting for a tail chunk that
-    never arrives. Without this wrapper, `async for` blocks forever.
+    1. Per-chunk timeout (`chunk_timeout_s`): ends iteration if the gap
+       between chunks exceeds N seconds. Catches mid-stream stalls.
+    2. Total timeout (`total_timeout_s`): ends iteration once the
+       cumulative wall time crosses N seconds, regardless of chunk
+       activity. Catches the case where the provider keeps emitting
+       keepalive / empty chunks every <chunk_timeout but never
+       actually closes the stream.
 
-    `timeout_s=None` disables the per-chunk timeout (callers who know
-    they'll never see this hang shape).
-
-    On timeout, exits the iteration cleanly. The downstream consumer
-    sees a normal end-of-stream and returns whatever it had accumulated
-    — typically a complete tool_use chunk emitted earlier in the stream.
+    Either `None` disables that nail. On timeout, exits cleanly with
+    a stderr log so a human watching the agent run knows why the
+    stream ended. The downstream consumer sees end-of-stream and
+    returns whatever chunks it had accumulated.
     """
-    if timeout_s is None:
+    import sys as _sys  # noqa: PLC0415 — keep stderr access local
+    import time as _time  # noqa: PLC0415
+
+    started = _time.monotonic()
+    chunk_count = 0
+
+    if chunk_timeout_s is None and total_timeout_s is None:
         async for chunk in stream:
             yield chunk
         return
+
     aiter = stream.__aiter__()
     while True:
+        if total_timeout_s is not None:
+            elapsed = _time.monotonic() - started
+            remaining = total_timeout_s - elapsed
+            if remaining <= 0:
+                print(
+                    f"[{label}] total-stream timeout after "
+                    f"{elapsed:.1f}s ({chunk_count} chunks) — ending stream",
+                    file=_sys.stderr,
+                    flush=True,
+                )
+                return
+            per_call_timeout = remaining
+            if chunk_timeout_s is not None:
+                per_call_timeout = min(per_call_timeout, chunk_timeout_s)
+        else:
+            per_call_timeout = chunk_timeout_s
+
         try:
-            chunk = await asyncio.wait_for(aiter.__anext__(), timeout=timeout_s)
+            chunk = await asyncio.wait_for(
+                aiter.__anext__(),
+                timeout=per_call_timeout,
+            )
         except StopAsyncIteration:
             return
         except TimeoutError:
+            elapsed = _time.monotonic() - started
+            print(
+                f"[{label}] chunk timeout after {elapsed:.1f}s "
+                f"({chunk_count} chunks received) — ending stream",
+                file=_sys.stderr,
+                flush=True,
+            )
             return
+        chunk_count += 1
         yield chunk
 
 
@@ -265,6 +303,13 @@ class LiteLLMClient:
     # between chunks at 30 s detects that hang and gracefully ends the
     # stream with whatever was already received.
     stream_chunk_timeout_s: float | None = 30.0
+    # Absolute cap on streaming consumption. Catches the failure mode
+    # where a provider keeps emitting keepalive / empty chunks every
+    # <chunk_timeout but never actually closes the stream — the
+    # per-chunk timer keeps resetting and we'd loop forever. 180 s is
+    # generous for any normal completion (long-form 8k-token output is
+    # bounded by max_tokens) while still bounding the worst case.
+    stream_total_timeout_s: float | None = 180.0
 
     async def stream(
         self,
@@ -327,7 +372,12 @@ class LiteLLMClient:
         tool_name: str | None = None
         tool_args_buf = ""
 
-        async for chunk in _iter_with_chunk_timeout(resp, self.stream_chunk_timeout_s):
+        async for chunk in _iter_with_chunk_timeout(
+            resp,
+            self.stream_chunk_timeout_s,
+            self.stream_total_timeout_s,
+            label=f"llm:{self.model}",
+        ):
             if isinstance(chunk, dict):
                 yield chunk
                 continue
