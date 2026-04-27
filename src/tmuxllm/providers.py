@@ -49,6 +49,15 @@ class Profile:
     # incident: a single OpenRouter call hung indefinitely with no
     # response, the agent counted heartbeat ticks forever.
     request_timeout_s: float | None = 120.0
+    # Per-chunk inactivity timeout for the streamed response. Catches
+    # mid-stream stalls. None disables. See LiteLLMClient docstring
+    # for the difference between this and request_timeout_s.
+    stream_chunk_timeout_s: float | None = 30.0
+    # Absolute wall-clock cap on streaming consumption. Catches
+    # providers that keep trickling keepalive chunks but never close
+    # the stream — the per-chunk timer keeps resetting indefinitely.
+    # None disables (no upper bound on stream wall time).
+    stream_total_timeout_s: float | None = 60.0
 
 
 def load_profile(path: str | Path) -> Profile:

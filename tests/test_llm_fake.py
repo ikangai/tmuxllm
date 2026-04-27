@@ -229,6 +229,138 @@ async def test_litellm_normalizes_openai_style_tool_deltas(monkeypatch):
     assert tool_uses[0]["input"] == {"keys": "ls\r"}
 
 
+async def test_litellm_emits_tool_use_when_finish_reason_is_stop(monkeypatch):
+    """OpenRouter forwarding Gemini sends finish_reason='stop' for tool
+    calls (Gemini's native finish reason is STOP). Our consumer must
+    still emit tool_use — the accumulated tool_name is the
+    authoritative signal that a tool call landed, not the finish_reason
+    string. Real-use bug: the agent hung indefinitely on a 662 ms
+    Gemini response because the stream never produced a 'tool_calls'
+    finish_reason that matched our exact-match condition."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient
+
+    class Func:
+        def __init__(self, name=None, arguments=None):
+            self.name = name
+            self.arguments = arguments
+
+    class ToolDelta:
+        def __init__(self, index=0, id=None, name=None, arguments=None):
+            self.index = index
+            self.id = id
+            self.function = Func(name, arguments)
+
+    class Delta:
+        def __init__(self, tool_calls=None):
+            self.tool_calls = tool_calls
+
+    class Choice:
+        def __init__(self, delta, finish_reason=None):
+            self.delta = delta
+            self.finish_reason = finish_reason
+
+    class Chunk:
+        def __init__(self, choices):
+            self.choices = choices
+
+    async def fake_acompletion(**kwargs):
+        async def gen():
+            yield Chunk(
+                [Choice(Delta(tool_calls=[ToolDelta(id="t1", name="send_line")]))],
+            )
+            yield Chunk(
+                [
+                    Choice(
+                        Delta(tool_calls=[ToolDelta(arguments='{"text":"echo hi"}')]),
+                    ),
+                ],
+            )
+            # Finish with "stop" — what Gemini emits even when tool calls were produced.
+            yield Chunk([Choice(Delta(tool_calls=None), finish_reason="stop")])
+
+        return gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="openrouter/google/gemini-3.1-flash-lite-preview")
+    chunks = []
+    async for c in client.stream(messages=[], tools=[]):
+        chunks.append(c)
+
+    tool_uses = [c for c in chunks if c.get("type") == "tool_use"]
+    assert len(tool_uses) == 1, (
+        f"expected exactly one tool_use; got {len(tool_uses)} chunks: {chunks}"
+    )
+    assert tool_uses[0]["name"] == "send_line"
+    assert tool_uses[0]["input"] == {"text": "echo hi"}
+
+
+async def test_litellm_emits_accumulated_tool_use_on_stream_end_without_finish(monkeypatch):
+    """Stream-end safety net: if the iterator exits while we have an
+    accumulated tool_name but never saw any finish_reason, emit the
+    tool_use anyway. Defends against providers that drop the stream-
+    close signal — without this, a wedged provider that delivers all
+    the tool_call data but never sends a [DONE] chunk would lose the
+    tool call entirely once the chunk-timeout wrapper bailed out."""
+    import litellm
+
+    from tmuxllm.llm import LiteLLMClient
+
+    class Func:
+        def __init__(self, name=None, arguments=None):
+            self.name = name
+            self.arguments = arguments
+
+    class ToolDelta:
+        def __init__(self, index=0, id=None, name=None, arguments=None):
+            self.index = index
+            self.id = id
+            self.function = Func(name, arguments)
+
+    class Delta:
+        def __init__(self, tool_calls=None):
+            self.tool_calls = tool_calls
+
+    class Choice:
+        def __init__(self, delta, finish_reason=None):
+            self.delta = delta
+            self.finish_reason = finish_reason
+
+    class Chunk:
+        def __init__(self, choices):
+            self.choices = choices
+
+    async def fake_acompletion(**kwargs):
+        async def gen():
+            # Emit complete tool_call data, then end the stream WITHOUT
+            # any finish_reason. Models / providers that fail to send
+            # the close signal exhibit this shape.
+            yield Chunk(
+                [Choice(Delta(tool_calls=[ToolDelta(id="t1", name="send_line")]))],
+            )
+            yield Chunk(
+                [
+                    Choice(
+                        Delta(tool_calls=[ToolDelta(arguments='{"text":"x"}')]),
+                    ),
+                ],
+            )
+            # Stream ends here — no finish_reason chunk.
+
+        return gen()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(model="anthropic/claude-opus-4-7")
+    chunks = [c async for c in client.stream(messages=[], tools=[])]
+    tool_uses = [c for c in chunks if c.get("type") == "tool_use"]
+    assert len(tool_uses) == 1, "stream-end safety net must emit accumulated tool"
+    assert tool_uses[0]["name"] == "send_line"
+    assert tool_uses[0]["input"] == {"text": "x"}
+
+
 async def test_litellm_openai_dialect_wraps_tools(monkeypatch):
     """When tool_dialect='openai', LiteLLMClient must translate native Anthropic
     tool schemas ({name, description, input_schema}) into OpenAI function shape

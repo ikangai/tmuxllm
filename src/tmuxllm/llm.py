@@ -306,10 +306,11 @@ class LiteLLMClient:
     # Absolute cap on streaming consumption. Catches the failure mode
     # where a provider keeps emitting keepalive / empty chunks every
     # <chunk_timeout but never actually closes the stream — the
-    # per-chunk timer keeps resetting and we'd loop forever. 180 s is
-    # generous for any normal completion (long-form 8k-token output is
-    # bounded by max_tokens) while still bounding the worst case.
-    stream_total_timeout_s: float | None = 180.0
+    # per-chunk timer keeps resetting and we'd loop forever. 60 s is
+    # comfortable for typical agent decisions (a few hundred tokens
+    # of output max). Long-form drafts that need more should override
+    # via the profile's stream_total_timeout_s.
+    stream_total_timeout_s: float | None = 60.0
 
     async def stream(
         self,
@@ -402,7 +403,19 @@ class LiteLLMClient:
                     yield {"type": "text_delta", "text": text}
                 tool_name, tool_args_buf = _update_tool_state(delta, tool_name, tool_args_buf)
 
-            if getattr(choice, "finish_reason", None) == "tool_calls" and tool_name is not None:
+            # Emit tool_use whenever the model signals it's done (any
+            # finish_reason value) AND we have an accumulated tool call.
+            # Providers vary in the finish_reason they emit for tool
+            # calls: OpenAI sends "tool_calls"; Anthropic via LiteLLM may
+            # send "tool_use"; OpenRouter forwarding Gemini sends "stop"
+            # because Gemini's native finish reason is STOP. The
+            # accumulated tool_name is the authoritative signal that a
+            # tool call landed; the finish_reason just tells us the
+            # model is done streaming arguments. Trust both.
+            if (
+                getattr(choice, "finish_reason", None) is not None
+                and tool_name is not None
+            ):
                 try:
                     parsed = json.loads(tool_args_buf) if tool_args_buf else {}
                 except json.JSONDecodeError:
@@ -410,3 +423,16 @@ class LiteLLMClient:
                 yield {"type": "tool_use", "name": tool_name, "input": parsed}
                 tool_name = None
                 tool_args_buf = ""
+
+        # Stream-end safety net: if the iterator exits (naturally OR via
+        # the chunk-timeout wrapper) while we still have an accumulated
+        # tool call without a finish_reason ever arriving, emit it
+        # anyway. The model produced a complete tool call; we just
+        # didn't see the close signal. Without this, a wedged provider
+        # that drops the [DONE] sentinel would lose the tool call entirely.
+        if tool_name is not None:
+            try:
+                parsed = json.loads(tool_args_buf) if tool_args_buf else {}
+            except json.JSONDecodeError:
+                parsed = {"_raw": tool_args_buf}
+            yield {"type": "tool_use", "name": tool_name, "input": parsed}

@@ -164,6 +164,8 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
             max_tokens=profile.max_tokens,
             provider_order=profile.provider_order,
             timeout_s=profile.request_timeout_s,
+            stream_chunk_timeout_s=profile.stream_chunk_timeout_s,
+            stream_total_timeout_s=profile.stream_total_timeout_s,
         )
 
     action_history: list[ActionRecord] = []
