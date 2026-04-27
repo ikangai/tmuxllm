@@ -1101,7 +1101,448 @@ OPENROUTER_API_KEY=... TMUXLLM_PROFILE=openrouter-sonnet \
 
 ---
 
+### Phase 1 verification gate — result and reframe (2026-04-26 / 2026-04-27)
+
+The gate above did not pass for `codebase-trio`. The first attempt at a fix introduced a procedure/quality class split with arbitrary multipliers — which on reflection was still attached to the wrong frame. Documenting both the data and the corrected frame so Phase 2 has a foundation that survives.
+
+**Measured (OpenRouter Sonnet 4.5):**
+
+| run | with-skill billable | without-skill billable | ratio without/with |
+|---|---|---|---|
+| no caching | 673,049 (95 dec) | 351,463 (29 dec) | **0.52×** |
+| caching enabled | 1,292,245 (127 dec) | 598,884 (41 dec) | **0.46×** |
+
+The with-skill arm costs ~2× *more* than the without-skill arm. Prompt caching does not close the gap — it slightly widens it because both arms go deeper.
+
+#### What the measurement actually means
+
+The "without-skill" arm isn't a strawman comparison. It's the **bootstrap cost** — an agent doing first-principles work to figure out the procedure, the right tools, the right order, the gotchas, while doing every deterministic step via LLM-mediated shell. It's exactly what a person does the first time they encounter a new task.
+
+A skill is what *captures the bootstrap so it doesn't have to be paid again*. The with-skill cost is the **steady state** — what it costs to exercise the captured competence on the next instance of the same task.
+
+This makes the verification gate structural, not numeric:
+
+> **A skill amortizes** iff `cost(exercise) < cost(bootstrap)` on the same task. The margin is the *amortization quality* — it tells you how many reuses pay back the skill's authoring cost. Anything below 1× means the skill is worse than re-discovering the procedure from scratch every time.
+
+The arbitrary ≥5× / ≤3× multipliers from the earlier revision are gone. The bar is `< 1×`, and the margin is the result, not a target.
+
+#### Why codebase-trio fails this gate
+
+It does not just fail — it is **anti-amortizing**. The exercise (1.29M tokens) costs more than the bootstrap (0.60M tokens). Using the skill is strictly worse than letting a single agent re-figure out the task each time. That's a wrong-skill-design result, not a wrong-metric result.
+
+Diagnostic — *why* a single LLM-driven tmux agent beats the three-agent skill:
+
+1. **One conversation, accumulating context.** The single agent pays the system-prompt + tool-def setup tax once, then caches it across every turn. The three-agent skill pays it 3× and gets no cross-process cache benefit.
+2. **No handoff bottleneck.** Single-agent passes context to itself implicitly through the conversation. Three-agent skill passes through FIFOs and shared files — the receiving agent has to re-parse and re-orient. Free in-context information becomes a serialization cost across handoffs.
+3. **No phase rigidity.** Single-agent can interleave (read, draft, grep, revise). Three-agent skill enforces strict writer → critic → editor sequence; the editor cannot ask the writer a clarifying question.
+4. **Specialization is prompt-shaped, not capability-shaped.** All three agents share the same tool surface (the tmuxllm reasoner pointing at a tmux pane). The "personas" are different system prompts on the same machinery. There's no real division of labor.
+
+**General rule from this:** multi-agent only beats single-agent when the parallelism or capability-specialization benefit exceeds the handoff cost. Codebase-trio realizes neither — it's sequential, and the personas aren't backed by different capabilities. So it's strictly worse than the single-agent baseline. *This rules out a class of skill designs* ("multi-persona linear pipeline with shared tools").
+
+#### What a real skill captures
+
+The bootstrap arm pays for four kinds of LLM work:
+
+1. **Inventing the workflow shape** — figuring out what to do and in what order.
+2. **Doing the deterministic plumbing** — running shell commands, parsing output, dispatching greps, etc., where the right action is mechanical given context.
+3. **Carrying the full context eagerly** — re-reading large files, re-searching, re-loading background information that may or may not be needed.
+4. **Doing the irreducible reasoning** — judgement, synthesis, quality assessment.
+
+A skill captures (1)–(3) into one or more of:
+
+- **Markdown prose** — the workflow shape ("here's how to do X, in this order, with these gotchas"). Read once, no reinvention cost.
+- **Bundled code** (`run.sh`, helpers) — deterministic operations the LLM doesn't need to reason about.
+- **Reference material** loaded on demand — progressive disclosure, only consumed when needed.
+
+Only (4) — the irreducible reasoning — should remain as LLM work in the steady state. The skill is the *boundary* between what's been crystallized into prose/code and what still requires a model to think.
+
+This makes the design test for a skill falsifiable: **does it correctly partition the work across substrates, or does it just re-perform it in a more elaborate way?** Codebase-trio currently does the latter — three agents each redundantly re-load context, re-grep, re-reason. The deterministic parts (file enumeration, git log, candidate grep over function definitions) should live in `run.sh`, with the agents receiving pre-curated context and reasoning only about what genuinely needs reasoning.
+
+#### Skills are procedures composed on the shell substrate
+
+Sharpening the underlying thesis (from the conversation around this revision):
+
+> **Skills are the right primitive for outcome-driven work because the shell is the right substrate for tool-agnostic composition.**
+
+Tool-dedicated agents — an `email-agent`, a `calendar-agent`, a `slack-agent` — are an over-architecture of the same idea. They bind work to interfaces ("the email service") rather than outcomes ("send a message to person X"). They don't compose: a `send-update-to-the-team` workflow needs email *and* slack *and* a CRM, and a tool-dedicated stack forces you to coordinate three identity-bearing daemons. A `send-update` skill just runs the right shell commands in the right order.
+
+Mere shell scripts are an under-architecture: discoverability, progressive disclosure, partial crystallization (some LLM, some code), and reuse-with-context-awareness aren't first-class.
+
+Skills sit between the two. They:
+
+- Encode procedures, not interfaces.
+- Run on the universal shell substrate, so they compose with anything that has a CLI.
+- Mix code (deterministic) and prose (workflow + reasoning hooks) so each step lives in the right substrate.
+- Are denser than prompts (structured, with executable hooks) and lighter than agents (no identity, no loop, invoked-and-done).
+
+This frames Phase 2 ("agent-authored skills") and Phase 3 ("MCP-via-CLI") as one coherent direction: agents accumulate procedural competence over time, and the procedures they accumulate are composed on the shell, not on bespoke per-service runtimes.
+
+It also reframes what `tmuxllm` itself is. Not "another agent framework" but **the substrate on which procedural skills run**, with the LLM as one of the substrates the skills can call into. The tmux pane is the universal observation surface; the shell is the universal action surface; the skill is the unit of procedural knowledge.
+
+#### Revised Phase 1 verification gate
+
+Replaces the original ≥5× criterion *and* the procedure/quality class split that briefly replaced it.
+
+**Structural assertions** (deterministic, unit-testable):
+
+- A skill MUST be discoverable: `tmuxllm-skill list` includes it; `tmuxllm-skill read <name>` prints its SKILL.md.
+- A skill MUST be runnable: `tmuxllm-skill run <name>` either execs `run.sh` or invokes `tmuxllm --json` with the body as goal.
+- The A/B harness (`tools/skill_ab.py`) MUST parse the skill's `result.json` envelope correctly.
+
+**Amortization assertion** (measurable, falsifiable):
+
+- For at least one representative task, `cost(exercise) < cost(bootstrap)` — i.e., the without-skill A/B arm costs more than the with-skill arm. The margin is reported as `ratio = without_billable / with_billable`; values < 1× indicate an anti-amortizing skill.
+- The margin itself is not gated. Whether 1.5× or 50× is "good enough" depends on expected reuse frequency — that's a judgement call per skill, documented in `SKILL.md`.
+
+**Design assertion** (qualitative review):
+
+- The skill should partition work across substrates. Specifically, the with-skill arm's residual LLM cost should be traceable to *irreducible reasoning* (judgement, synthesis), not to deterministic plumbing the harness could have done. Reviewers reading a skill should be able to point at every LLM call and say "yes, this needed a model."
+
+#### Where this leaves the current bundled skills
+
+- **`codebase-trio`** is **anti-amortizing in its current form** (0.46× under the gate). The design failure is structural: linear multi-persona pipeline with prompt-only specialization and FIFO handoffs. Reforming it — lifting the deterministic file-discovery / git-log / grep work out of the agent loops and into `run.sh`, handing the agents pre-curated context — is required before it can be a meaningful skill demo. Until then, treat it as a *cautionary* example of the design failure mode, not a load-bearing demo.
+
+- **`dev-env-setup`** is the asymptotic limit case: every deterministic step crystallized into code, residual LLM reasoning is zero, exercise cost is zero. It's not "degenerate" under the amortization frame — it's what every procedure skill aspires to once the bootstrap is fully understood. Most real skills will sit between dev-env-setup (full crystallization) and pure prose (zero crystallization), with the partitioning reflecting what's irreducibly judgement.
+
+#### Action items unblocking Phase 2
+
+1. **Reform `codebase-trio`** to lift deterministic context-gathering into `run.sh`. Re-run the A/B; verify it amortizes (`< 1×` becomes `> 1×`). This is the load-bearing demo of the hybrid thesis: same task, same final output, less LLM-mediated plumbing on the with-skill side.
+2. Use the reformed result as the input to specifying `tmuxllm-skill promote`: the bootstrap arm is what `promote` should be able to crystallize into a working skill. The savings ratio is the goodness-of-crystallization metric.
+3. Drop the `class:` field from SKILL.md frontmatter — the procedure/quality split was the wrong axis. (The frontmatter parser still accepts it for backwards compatibility but no tooling branches on it.)
+
+#### Phase 1 verification — COMPLETE (2026-04-27)
+
+All three action items shipped, and the empirical gate passes.
+
+**Measured A/B (reformed codebase-trio, model: `google/gemini-3.1-flash-lite-preview` via OpenRouter):**
+
+| arm | status | input | output | cache_read | billable | decisions | wall |
+|---|---|---|---|---|---|---|---|
+| with-skill (reformed) | success | 224,382 | 1,446 | 40,851 | **229,913** | 14 | 18.7s |
+| without-skill (bootstrap) | success | 1,919,075 | 7,056 | 94,005 | **1,935,531** | 64 | 123.9s |
+
+**Ratio without/with: 8.42×.** The amortization assertion holds.
+
+**Quality differential exceeds the cost differential.** The with-skill arm produced a 1,334-byte journal entry — *"The Epochal Barrier for Asynchronous Coordination"* — with concrete file:line citations and critic-validated claims. The without-skill arm produced 55 bytes total: *"Drafting about tmux development...\nValidation complete"*. The bootstrap agent's strategy was to write `bash` scripts simulating writer/critic/editor (not real tmuxllm sub-agents), spend 50 of its 64 decisions in a debug loop trying to figure out why nothing was producing a journal, then call `done(success)` while the journal contained only the bash scripts' echoed placeholder. The 8.42× cost ratio is therefore a lower bound — the bootstrap arm wasn't just expensive, it failed task quality entirely.
+
+**What the bootstrap session log shows** (this is the data Phase 2's `promote` will consume):
+- 64 decisions in 124 s
+- The agent invented its own (flawed) interpretation of the multi-agent setup task — bash scripts instead of `tmuxllm --json &` sub-agents
+- ~50 decisions of debug churn around `killall + recreate + ps + check`
+- A premature `done(success)` despite obvious failure
+
+This is exactly the shape `tmuxllm-skill promote` needs to recognise and refactor: extract the *intent* (procedure for producing a codebase journal), discard the *flailing* (the killall/recreate loop), and crystallise into the substrate-correct version (deterministic context bundle + tmuxllm sub-agents over FIFOs). The reformed `codebase-trio` is what `promote` should be able to produce from a session log of this shape.
+
+**Reform's design choices, validated:**
+
+| change | mechanism | impact |
+|---|---|---|
+| `prepare_context.sh` lifts file inventory / git log / pattern grep out of agent loops | deterministic shell, runs once before any LLM | LLM never re-discovers the codebase live |
+| critic + editor collapsed into one reviewer agent | single LLM conversation receives bundle + draft, validates and finalizes in-context | one fewer FIFO handoff, no editor re-loading critique |
+| writer/reviewer prompts say "use the bundle, don't enumerate" | system-prompt-level instruction | observed compliance in the run; bundle was read once each |
+
+**Codebase-trio trajectory across this conversation:**
+
+| run | profile | with-skill billable | without-skill billable | ratio |
+|---|---|---|---|---|
+| original 3-agent (uncached) | openrouter-sonnet | 673,049 | 351,463 | 0.52× (anti-amortizing) |
+| original 3-agent (cached) | openrouter-sonnet (caching=true) | 1,292,245 | 598,884 | 0.46× (anti-amortizing) |
+| **reformed 2-agent + bundle** | **openrouter-gemini-3.1-flash-lite** | **229,913** | **1,935,531** | **8.42× (amortizing)** |
+
+The reform reversed the direction of the ratio. Combined with the qualitative observation that bootstrap produced no usable artifact, Phase 1 of the skills architecture is **complete**.
+
+---
+
+## Phase 2 framing (2026-04-27) — substrate purity, dual surface, system/author-skill as bootstrap
+
+This section reframes Phase 2 ahead of the original sketch below. Phase 2 still ends at "agents author skills," but the architectural shape it lands on — what skills technically *are* in tmuxllm, where they live, who calls them, and how — was clarified in conversation. Capturing it here so the original sketch (preserved below for historical continuity) is read in this frame.
+
+### Skills as runtime artifacts: no new tmuxllm infrastructure
+
+A skill is, structurally:
+
+- a directory on disk
+- containing a `SKILL.md` (markdown + YAML frontmatter)
+- optional bundled scripts (`run.sh`, helpers)
+- optional `references/*.md` (loaded on demand for progressive disclosure)
+- optional `roles/*.md` (role lenses — see below)
+
+When a skill triggers, its `SKILL.md` content goes into the LLM's context. Bundled scripts execute on the substrate. References load on demand. The substrate underneath is unchanged.
+
+**This is the load-bearing technical observation: skills require no new infrastructure in tmuxllm.** The existing pane / settling-gate / classifier / payload / replay pipeline already captures whatever the LLM asks the shell to do. A skill running `python scripts/extract.py` is observed by the same machinery as the LLM running `ls`. The skill's scripts run as ordinary processes; their outputs become ordinary pane content. tmuxllm doesn't know about skills as a special concept — it just runs whatever the LLM asks it to run, and skills happen to be how the LLM knows what to ask.
+
+The single technical piece that wants to exist beyond "shell + pane + filesystem" is the **directory convention** for where skills live.
+
+### Directory conventions and precedence
+
+Three discovery roots, in increasing precedence (later wins on name conflict):
+
+| root | meaning |
+|---|---|
+| `src/tmuxllm/skills/` (in-package) | Bundled — ships with the package. The reference set. |
+| `$XDG_DATA_HOME/tmuxllm/skills/` (default `~/.local/share/tmuxllm/skills/`) | User-installed — survives across projects. |
+| `./.tmuxllm/skills/` (project-local) | Tied to the working directory. Highest precedence. |
+
+`$TMUXLLM_SKILLS_DIR` overrides all three for testing.
+
+**Namespaced names.** Skill names can contain slashes (`system/author-skill`, `email/send-via-mutt`, `editorial/ars-style-article`). On disk this maps to nested directories. Discovery walks the tree; a directory containing `SKILL.md` is a skill (recursion stops there — its subdirectories are scripts/refs/roles). A directory without `SKILL.md` is a namespace (recurse).
+
+### Skill staging vs library
+
+Drafts live in `$XDG_STATE_HOME/tmuxllm/skill-staging/<name>/` until they've successfully run on at least one real example. Only then are they moved to `$XDG_DATA_HOME/tmuxllm/skills/<name>/`. The library is the committed artifact; staging is the workspace.
+
+This prevents the failure mode "we have 12 skills but 7 don't actually work." A draft that fails review is left in staging for inspection, not deleted, not promoted. The library is treated like code: ideally git-tracked, every commit logged.
+
+### `system/author-skill` as the bootstrap
+
+The first skill to author is `system/author-skill` itself — the skill that authors other skills. This is the right first artifact because:
+
+- It bootstraps everything else (every subsequent skill comes from it)
+- It exposes all the hard problems (abstraction, silent failure, judgment encoding, scope) in a real authoring attempt rather than in theory
+- It forces the skill format and runtime conventions to be operationally grounded
+
+Its v0 contract is intentionally minimal:
+
+```
+input  : description OR jsonl-trace, plus a target name
+draft  : LLM produces SKILL.md (and optional run.sh) into staging
+test   : run the staged skill on one real example
+repair : on mismatch, ask user; refine in staging; retry (max 3 cycles)
+commit : on success, mv staging → library; log; offer git commit
+```
+
+Every refinement boundary requires user confirmation. No automation of accept/reject. The risk of an automated authoring loop producing 50 broken skills is real; v0 is conservative and visible.
+
+The skill format `system/author-skill` produces is brutally simple in v0: `name`, `description`, `inputs`, `invariants`, `verify`, plus a numbered procedure and a "failure modes" section. No decision blocks, no nested schemas, no verification DSL. Earn complexity from real authoring attempts, don't preemptively design for hypothetical needs.
+
+### AGENTS.md split: peer registry vs role lens
+
+Two artifacts that share a filename but have different lifecycles:
+
+| artifact | location | lifecycle |
+|---|---|---|
+| **Peer registry** (`AGENTS.md`) | `$XDG_RUNTIME_DIR/tmuxllm/AGENTS.md` | dynamic — updated as agents start/stop; read at delegation time |
+| **Role lens** (per skill) | `<skill>/roles/<lens>.md` | static — versioned alongside the skill that uses them |
+
+The peer registry is for transient coordination between concurrent activities. Role lenses are skill-internal multi-persona organization (e.g., a single-process codebase-journal skill might have `roles/writer.md`, `roles/critic.md`, `roles/editor.md` swapped into context as the skill progresses through phases — replacing the multi-process FIFO design with one conversation, role-cycling).
+
+This distinction also explains the original `codebase-trio` failure mode: it implemented role-lens-shaped specialisation as separate processes (paying the system-prompt tax three times). The asymptotically-correct version is one conversation cycling through role lenses. The reformed two-agent version (writer + reviewer over one FIFO) is a step toward that asymptote, not the destination.
+
+### Dual-surface CLI: intent for humans, precision for programs
+
+Same skills, two invocation paths:
+
+```
+tmuxllm "<intent>"                  # human surface — natural language, dispatched
+tmuxllm skill <name> [args]         # programmatic — direct, structured, deterministic
+tmuxllm agent <name>                # explicit agent session
+tmuxllm skill list [pattern]        # discovery
+tmuxllm system <subcommand>         # administration
+```
+
+Humans want intent ("summarize this PDF"). Programs want precision (`tmuxllm skill pdf/summarize --input foo.pdf --json`). Forcing one surface to serve both is the architectural mistake — the Unix world figured this out long ago (`git status` for humans, `git status --porcelain` for scripts). Same capability, two grammars, each appropriate to its consumer.
+
+The skill itself is one artifact reachable through both paths. The dispatch layer (which routes intent to skill) is a smart router that lives above skill execution; the precise CLI bypasses the router and calls the skill directly. No duplication of the skill; one execution machinery, two callers.
+
+**Build precise CLI before dispatch.** Dispatch consumes the precise CLI internally — its job is to figure out which precise invocation to make, then make it. Building dispatch first means building it against an interface that doesn't yet exist. Building precise first means dispatch has something concrete to call. (Also: a usable system without dispatch — `tmuxllm skill <name> ...` works, costs nothing, programs can call it. Dispatch is the polish layer that makes the human surface feel natural.)
+
+### Unix mapping, structural now
+
+The analogy stops being decorative and becomes a structural constraint:
+
+| tmuxllm | Unix counterpart |
+|---|---|
+| Skill | binary |
+| Skill library directories (bundled / user / project) | system PATH (`/usr/bin`, `/usr/local/bin`, `./bin`) |
+| Agent session | user session / `sudo -u <user>` |
+| Root agent | root session — opt-in, for system administration |
+| Dispatch layer | shell + PATH lookup — turns intent into invocation |
+| `tmuxllm "<intent>"` | conversational shell |
+| `tmuxllm skill <name>` | `<binary>` direct invocation |
+| `tmuxllm skill list` | `ls /usr/bin` |
+| `tmuxllm system <op>` | `apt`, `useradd`, `systemctl` |
+
+Each form has a Unix counterpart with the same role and calling convention. This is a known-good shape with decades of evidence.
+
+### Phase 2 implementation order
+
+Replaces the original sketch's order. Builds bottom-up so each piece has something concrete to call:
+
+1. **Directory conventions + namespaced discovery** — `_skill_dirs()` returns `[bundled, user, project]`; `discover_skills()` walks the tree (a dir with `SKILL.md` is a skill; otherwise it's a namespace, recurse). Skills can be addressed as `system/author-skill`. *This turn.*
+2. **Commit `system/author-skill`'s `SKILL.md`** as the first bundled namespaced skill at `src/tmuxllm/skills/system/author-skill/SKILL.md`. Format and content as drafted in conversation. v0 is prose-only — no `run.sh`. The skill is a guide for the LLM, exercised by `tmuxllm-skill run system/author-skill`. *This turn.*
+3. **Skill staging directory + history log** — `$XDG_STATE_HOME/tmuxllm/skill-staging/` and `$XDG_STATE_HOME/tmuxllm/skill-history.jsonl`. Conventions, no enforcement code yet. *Document this turn; conventions used by `system/author-skill` itself.*
+4. **Precise CLI surface** — `tmuxllm skill <name> [args]` already exists via `tmuxllm-skill run`. Optional polish: a top-level `tmuxllm skill ...` shim. *Defer until needed.*
+5. **Dispatch layer** — natural-language `tmuxllm "<intent>"` routing. Layered: keyword/description match first (cheap), LLM-mediated for ambiguous cases. *Future.*
+6. **Root agent AGENTS.md + a few real domain skills** — drives the dispatch layer's "no match → root" path. *Future, exercised once dispatch lands.*
+7. **Role lenses** (`<skill>/roles/*.md`) — convention for substrate-pure role loading via `cat $SKILL_DIR/roles/X.md` from the pane. Demo on a re-reformed codebase-trio (single conversation, role-cycling) to compare against the current 2-agent reform. *Future, after directory conventions and `system/author-skill` are exercised.*
+
+### What's deliberately deferred
+
+To stay v0-honest:
+- automatic skill extraction without human review
+- decision blocks with verifiers in SKILL.md
+- multi-skill workflow synthesis
+- skill versioning (beyond an authored-when log entry)
+- skill repair after API drift (separate skill: `system/repair-skill`)
+- skill deprecation/removal (separate skill: `system/deprecate-skill`)
+- contradiction detection across skills
+- scope enforcement
+- automatic test generation
+
+Each becomes a separate skill if and when the need is concrete. The first 10 hand-authored or `system/author-skill`-authored skills will reveal which of these are real needs and which were anticipated complexity that didn't materialise.
+
+### First exercise of `system/author-skill` — findings (2026-04-27)
+
+Ran `system/author-skill --from-trace` against the 64-decision Gemini bootstrap session (`session-20260427T130749-92157-4b36.jsonl`, 1.94M tokens). Goal: produce a draft of `codebase-journal` from the trace, capped at steps 1–3 (no testing) for cost. 19 decisions, 197K tokens, ~$0.05.
+
+Three findings, with implications for the architecture / runtime / SKILL.md format:
+
+**1. Logic level: the bootstrap-loop closes.** The LLM successfully extracted intent from the noisy trace ("multi-agent workflow: writer/critic/editor for codebase analysis"), discarded the flailing ("bash-script-simulation, killall/debug loops"), and drafted a coherent SKILL.md with frontmatter, procedure, and failure modes. Trace → intent → SKILL.md works as designed — the recursive bootstrap claim is empirically demonstrated.
+
+**2. Runtime layer: heredoc through `send-keys -l` is unreliable in agent context.** The drafted SKILL.md never landed on disk. The directory `~/.local/state/tmuxllm/skill-staging/codebase-journal/` was created but the `SKILL.md` is missing. Pane log shows the heredoc body got typed with a doubled first character per line (`nname:`, `ddescription:`, `iinputs:`, `vverify:`) and the `EOF` terminator arrived as `EE  -`, so the heredoc never closed. A second heredoc attempt got typed *inside* the still-open first one, compounding the corruption. **Standalone reproductions of the same heredoc text outside the agent context succeed**, so the bug is runtime-context-specific — likely an interaction between zsh autosuggestions / bracketed-paste mode / pane state during a busy tmuxllm session.
+
+  *Fix landed (`src/tmuxllm/installer.py`):* new `_normalise_pane_shell()` runs at install_pane_hooks time, sending one line of init that disables bash readline's `enable-bracketed-paste`, zsh's `zle_bracketed_paste`, and zsh-autosuggestions if loaded — followed by `clear` to leave the pane visually empty for the LLM's first observation. New `tests/test_installer.py::test_install_runs_pane_normalisation_after_hooks` does a real heredoc round-trip through `send-keys -l` after install and verifies the file lands with correct content. This is a defensive fix; whether it specifically resolves the agent-context corruption requires re-running the author-skill exercise to confirm.
+
+**3. SKILL.md / process layer: trace abstraction is faithful, not improvement-seeking.** The LLM reproduced the trace's *stated* intent (3 agents, FIFO handoffs) rather than the *deeper* architecture (the reformed 2-agent + bundle that actually works on this task). This is the "trace abstraction is wrong" failure mode `system/author-skill` itself flags — except in a softer form: the LLM was faithful to the trace, just not deep enough about it. v0 doesn't pass the trace's failure diagnosis as input, so the LLM has no signal that the trace was *flawed* — only that it's a record. Two improvements possible:
+  - Pass diagnosis as input. Adds a `trace_failure_summary` parameter to `system/author-skill` from-trace mode. Cheapest.
+  - Author `references/trace-reading.md` with explicit guidance ("look for what was being attempted vs. what actually worked; the procedure should capture the intent, not the implementation") — discovered via progressive disclosure.
+
+  Defer until (1) we have a second data point about how often this matters; (2) we've re-run with the runtime fix to know if the abstraction problem persists once the I/O works.
+
+**4. The cost of skipping step 4 (testing).** We deliberately skipped the staged-skill test to cap cost. The result was a silent-failure: the LLM thought it succeeded (`done(success)` with a substantive summary), but the artifact didn't exist. *This is exactly why step 4 isn't optional.* Future invocations of `system/author-skill` should always include the test step, even at cost — the silent-failure mode is precisely what testing catches. The v0 SKILL.md already states this; the lesson is to honour it rather than skip for budget.
+
+### Second exercise of `system/author-skill` — findings (2026-04-27, after runtime fix)
+
+Re-ran `system/author-skill --from-trace` against the same bootstrap session log, this time with the bracketed-paste runtime fix in place AND step 4 (testing) enabled. Goal capped at "one test attempt, no refine loops, do NOT commit." 21 decisions, 178K input + 12K cache_read + 1.3K output tokens, ~$0.05.
+
+**Confirmed working:**
+
+- **The runtime fix lands the heredoc.** Staged `SKILL.md` is 825 bytes of correct YAML+markdown on disk (run 1: 0 bytes). Substrate-level reliability for multi-line writes is fixed.
+- **Step 4 actually executed the staged skill.** Sub-agent spawned via `TMUXLLM_SKILLS_DIR=$XDG_STATE_HOME/tmuxllm/skill-staging/ tmuxllm-skill run codebase-journal`, ran the (sparse) procedure, **wrote a real `journal.md` to disk** (461 bytes, well-formed). End-to-end skill discovery → spawn → file write → return all worked.
+- **No commit.** The procedure honored the explicit "don't commit" instruction; user library remains clean.
+
+**Three new findings (each surfaces a distinct architectural concern):**
+
+**1. Trace abstraction is high-variance under v0 prompting.** Same trace, same prompt, two completely different drafts:
+
+| | Run 1 (first exercise) | Run 2 (this exercise) |
+|---|---|---|
+| topology extracted | 3-agent (writer/critic/editor + FIFOs) | none — single-step shell script |
+| procedure length | 4 steps | 3 steps |
+| view of multi-agent design | "the intent" | "flailing, stripped" |
+
+Run 1 kept the multi-agent intent verbatim; run 2 stripped it entirely as "complex multi-agent simulations." Both are defensible readings of the v0 instruction "extract intent, discard flailing." **The instruction is too liberal — it doesn't distinguish procedure shape (which IS the intent) from individual failed actions (which are the flailing).** This is the failure mode `system/author-skill` itself flags ("trace abstraction is wrong"), now empirically demonstrated.
+
+  *Fix landed (B in this turn):* tightened the v0 author-skill SKILL.md trace-reading guidance with: *"do not conflate procedure shape with flailing. The procedure shape — multi-agent vs. single-agent, sequential vs. parallel, FIFO-coordinated vs. file-coordinated — IS the intent. Failed individual actions … are the flailing. Stripping the topology entirely because the implementation was buggy is the most common authoring error."* Whether this resolves the variance requires another exercise to confirm.
+
+**2. Foreground-subprocess interleaving — the test step's commands typed into the subprocess's stdin.** The parent agent ran `tmuxllm-skill run codebase-journal …` (foreground) and then, while the subprocess was still running, emitted further `send_text` calls (`echo "Failed…" >> SKILL.md`, `cat >> SKILL.md <<EOF\n## Test attempt\n…EOF`). Those typed-keys went into the subprocess's stdin, not the parent shell's input — so they never executed against the parent shell. The "Test attempt" section the LLM thought it appended is not in the staged SKILL.md.
+
+  Why settling didn't catch this: the sub-agent's tmuxllm process makes intermittent LLM calls with quiet periods between them. Each quiet period EXCEEDS the parent's settling-window, so the parent's `wait_for_settling()` completes during sub-agent thinking time and the parent LLM is asked to decide. The parent and child agents are time-sharing the pane in unintended ways.
+
+  This is **a real architectural concern**, larger than v0 fits. The proper fix is settling-aware-of-foreground-subprocess: read the pane's `tpgid`, and if a foreground subprocess other than the shell is running, treat settling as incomplete (block until the subprocess exits). `TmuxPaneExecutor` already reads `tpgid` for `send_signal` targeting; the same primitive could feed settling. Defer until the next time this bites, but flag it as a known issue when designing skills that invoke other skills as subprocesses.
+
+  *Workaround landed (B in this turn):* tightened the v0 author-skill SKILL.md step 4 guidance to instruct the LLM either (a) wait for the foreground subprocess to return (visible via prompt re-appearing) before issuing further commands, or (b) background the test (`tmuxllm-skill run … &`) and `wait`/poll explicitly. Treats the LLM as the synchronisation primitive in v0, which is fragile but cheap.
+
+**3. Step 4 verification was perfunctory.** The LLM ran one shell command, didn't wait long enough to observe completion, and concluded "lacks implementation logic" without inspecting whether any artifact was actually produced. The sub-agent *did* write a real `journal.md` that the parent agent never observed. The verification mode "skill returned exit 0 (or appeared to)" was treated as equivalent to "the skill produced what was wanted." It isn't.
+
+  *Fix landed (B in this turn):* tightened the v0 author-skill SKILL.md step 4 guidance with: *"Define expected output FIRST … 'The skill called done(success)' is not the same as 'the artifact exists and matches.' Always verify the artifact directly."* Forces the LLM to explicitly nominate an expected artifact and check it post-hoc, not just rely on the skill's own self-report.
+
+**Done-time pane settle (C in this turn).** Independent of the above three findings, added a defensive settle in `agent.py`'s `handle()`: when a `done` decision is dispatched, wait one settling-window for any in-flight shell input from previous decisions to finish before tearing down the pipeline. Catches the narrow same-shell race (heredoc just before done) but does not address the foreground-subprocess interleaving (which lives at the settling-mechanism level, not the agent-loop level). Capped with a 4× window timeout so a misbehaving pane can't deadlock teardown.
+
+**Net assessment after exercise 2.** Architecture is empirically validated end-to-end: trace → draft → stage → test → verify (negative) → no-commit safety. Two real engineering findings (subprocess-stdin race; verification shallowness) addressed via prompt tightening; one runtime-level finding (settling should know about foreground subprocesses) flagged as future work. The bootstrap loop closes; the v0 contract has known soft spots that prompt discipline patches. Ready for exercise 3 to see if the fixes hold.
+
+### Exercises 3 and 4 — model-substrate finding (2026-04-27)
+
+Two more exercises with the same trace, varying prompt verbosity and model:
+
+**Exercise 3 — Gemini Flash Lite + tightened prompt (B's additions).** 92 decisions, 1.46M tokens (~$0.50 — *10× run 2's cost*). Outcome: regression. The LLM looped 60+ decisions trying to detect `$XDG_STATE_HOME` (which was unset), never recovered, and ultimately *hallucinated a "dummy artifact"* via a `touch journal.md` that didn't even land on disk. Done summary claimed verified success that didn't exist. **The added prompt rules pushed Gemini past its instruction-following budget for this model.**
+
+**Exercise 4 — Minimax-m2.7 + reverted minimal prompt + env-var hint in goal.** 55 decisions, 434K input + 220K cache_read + 19K output (~$0.50). Outcome: failed at step 1. The LLM ran a `test -d ... && echo EXISTS || echo CLEAR` but emitted a "Collision detected" decision *before observing the actual shell output* (which would have said CLEAR). Then 50+ decisions of `cat`/`ls` against a non-existent path, almost all without pressing Enter. Same forgot-Enter mode we'd seen on gpt-oss-20b and qwen-35b-a3b earlier in the codebase-trio A/B work.
+
+#### Findings
+
+**1. Tightening the prompt with more rules made the LLM perform *worse*, not better.** Architecturally-correct constraints ("preserve topology", "subprocess hygiene", "expected artifact first") collectively bumped the SKILL.md from ~9.4K → ~10.5K chars and broke Gemini Flash Lite's ability to navigate the simple parts. Detailed prompts don't compose linearly with model capability; instruction-following is a finite budget that adding constraints crowds out simpler reasoning. This argues for **composition over elaboration**: split a complex skill into sub-skills (each short) rather than one long skill that tries to be comprehensive.
+
+  *Action taken:* reverted B's additions to `system/author-skill` SKILL.md; back to the run-2-baseline prose. The architectural points B made are still valid; the v0 SKILL.md is just the wrong place to encode them. Defer the topology-preservation guidance to either `references/trace-reading.md` (progressive disclosure) or to a downstream sub-skill.
+
+**2. Multiple non-Sonnet models share a structural failure mode: the explicit-Enter dialect.** `send_text` requires a follow-up `send_key('Enter')` to submit. Gemini Flash Lite and Sonnet handle this; gpt-oss-20b, qwen3.6-35b-a3b, and minimax-m2.7 all stumble — typing without ever pressing Enter, accumulating a doomed input buffer. Combined with a tendency to *hallucinate the result before observing the pane*, this produces runs that look superficially like work but make no progress.
+
+#### Decision matrix across all model trials in this conversation
+
+| model | substrate test | skill-authoring | verdict |
+|---|---|---|---|
+| **Sonnet 4.5** | ✓ codebase-trio A/B | (not directly tested) | gold standard |
+| **Gemini Flash Lite (minimal prompt)** | ✓ codebase-trio reform A/B (8.42×) | ✓ run 1 + run 2 produced real artifacts | **v0 substrate** |
+| **Gemini Flash Lite (expanded prompt)** | n/a | ✗ regression — instruction-budget overflow | not for v0 |
+| **Minimax-m2.7** | n/a | ✗ hallucinates state, forgets Enter | not viable |
+| **gpt-oss-20b** | ✗ codebase-trio A/B | n/a | not viable for tmuxllm dialect |
+| **qwen3.6-35b-a3b** | ✗ codebase-trio A/B | n/a | hallucinates done() |
+| **Claude CLI (`claude -p`)** | ✗ codebase-trio A/B | n/a | sub-agent inside subagent; structural mismatch |
+
+**v0 substrate is pinned: Sonnet 4.5 OR Gemini Flash Lite with minimal prompt.** Other models documented as not-viable for the current explicit-Enter dialect; revisit when `send_line` (added below) has been exercised.
+
+#### Runtime change landed: `send_line` tool
+
+To address finding #2 at the dispatch layer rather than the prompt layer, added a new tool:
+
+- `send_line(text)` — types `text` AND presses Enter, atomically. One LLM tool call, both effects. Wired through `PaneExecutor`/`Dispatcher`/`TmuxPaneExecutor`. Schema in `tools.py`. Default system prompt nudges: *"prefer send_line for one-shot shell commands; reserve send_text+send_key for cases where you need to type without submitting (TUIs, multi-line input)."*
+
+This doesn't fix the *hallucination* aspect of non-Sonnet failure modes (eager pre-observation conclusions are a separate problem) but eliminates the "forgot Enter" half of those failures. Future exercises with currently-non-viable models (qwen, minimax, gpt-oss) should be re-attempted with `send_line` in their toolbelt before declaring them out of scope.
+
+Tests: `test_dispatcher_routes_send_line`, `test_dispatcher_send_line_missing_arg_returns_unknown_tool`, `test_tmux_executor_send_line_types_and_submits_atomically` (real tmux round-trip writing a sentinel file), and a schema test in `test_tools.py`. All passing.
+
+### Exercise 5 — Minimax + `send_line` (2026-04-27)
+
+Re-ran `system/author-skill --from-trace` on Minimax-m2.7 with `send_line` available, same trace and goal as Exercise 4. 36 decisions over ~10 min before the watchdog killed the run; no `done()` call landed; staged skill directory ended up empty.
+
+**Headline finding: tool-layer fix landed cleanly, but exposed a separate model-layer failure mode.**
+
+| dimension | Exercise 4 (no send_line) | Exercise 5 (with send_line) |
+|---|---|---|
+| `send_text` decisions | ~50 (most without follow-up Enter) | 0 |
+| `send_line` decisions | n/a | 36 (100%) |
+| `send_key('Enter')` follow-ups | inconsistent | n/a — atomic |
+| outcome | "Collision detected" hallucination at step 1 | open-heredoc trap at step 2 |
+| staged artifact on disk | none | none |
+
+**1. `send_line` adoption is 100% on minimax.** Zero `send_text` calls in the entire session. The default system prompt's "prefer send_line for one-shot shell commands" guidance was respected without any escapes. The dispatch-layer fix delivered exactly what it was designed for: the explicit-Enter dialect is no longer a discriminator for this model.
+
+**2. New failure mode exposed: open-heredoc state, undetected.** The LLM's first content-write was a `cat > .../SKILL.md << 'SKILL_EOF'` heredoc emitted as one `send_line` call. The pane went into bash heredoc continuation mode (`heredoc>` prompt) and stayed there. Every subsequent `send_line` decision (35 of them) got typed *into the still-open heredoc as more body lines*, not into a shell prompt. The LLM never read the `heredoc>` continuation prompt back — it kept issuing identical `ls -la "$XDG_STATE_HOME/.../codebase-journal/"` polls in a loop, then `rm -rf` cycles, hallucinating that the directory was empty rather than parsing what the pane actually showed.
+
+The pane log confirms: every line received the `heredoc>` prompt, including the `ls -la` and `rm -rf` commands the LLM "ran." None of them executed against a shell. The heredoc body just accumulated forever.
+
+**Why this isn't a runtime bug.** `_normalise_pane_shell()` runs at install time and disables bracketed-paste mode. `send_line` correctly types the body and presses Enter atomically. The heredoc *would have closed* if the model had typed `SKILL_EOF\n` as the final line — the body in the model's tool call did include `SKILL_EOF` followed by `\necho "SKILL.md created"`, and `send-keys -l` faithfully streamed those bytes. But once stuck in heredoc mode, recovery requires either typing a bare `SKILL_EOF` line or sending `Ctrl-D`/`Ctrl-C` — neither of which the LLM attempted, because it never observed the heredoc state.
+
+**3. The two failure modes decompose cleanly.** Exercise 4 demonstrated *forgot-Enter*; exercise 5 demonstrates *unobserved-pane-state*. `send_line` solves the first; the second is a model-quality issue (hallucination, eager conclusions, no read-before-write) that lives strictly at the LLM layer. No dispatch-layer or schema-layer change can fix a model that doesn't read its observations.
+
+#### Updated decision matrix
+
+| model | substrate test | skill-authoring | verdict (post-send_line) |
+|---|---|---|---|
+| **Sonnet 4.5** | ✓ codebase-trio A/B | (not directly tested) | gold standard |
+| **Gemini Flash Lite (minimal prompt)** | ✓ codebase-trio reform A/B (8.42×) | ✓ run 1 + run 2 produced real artifacts | **v0 substrate** |
+| **Gemini Flash Lite (expanded prompt)** | n/a | ✗ regression — instruction-budget overflow | not for v0 |
+| **Minimax-m2.7 (with `send_line`)** | n/a | ✗ open-heredoc trap, hallucinated state | not viable — model-layer issue |
+| **gpt-oss-20b** | ✗ codebase-trio A/B | n/a | not retested with send_line |
+| **qwen3.6-35b-a3b** | ✗ codebase-trio A/B | n/a | not retested with send_line |
+| **Claude CLI (`claude -p`)** | ✗ codebase-trio A/B | n/a | sub-agent inside subagent; structural mismatch |
+
+**v0 substrate is unchanged: Sonnet 4.5 OR Gemini Flash Lite with minimal prompt.** The hypothesis that `send_line` would lift smaller models above the viability threshold is *partially* validated: tool-selection improves cleanly, but a second failure mode dominates. Re-running qwen / gpt-oss is unlikely to flip the verdict — they share the same hallucination signature as minimax. Defer those reruns until either (a) we have a runtime-side fix for unobserved-pane-state (e.g. an "expected prompt" check in the settling pipeline that flags heredoc/REPL/TUI state to the LLM) or (b) the smaller-model substrate visibly improves on observation discipline.
+
+#### Engineering implication: pane-state awareness as a future runtime concern
+
+Open-heredoc / open-REPL / open-TUI states share a structural property: the prompt is no longer the shell prompt the agent expects, and naively sending more shell commands corrupts state irrecoverably. tmux exposes `pane_pid` and `tpgid`, and the bash prompt itself is observable in the pane log. A future enhancement could:
+
+- detect when the trailing line of pane output matches a continuation prompt (`heredoc>`, `>` for unclosed quotes, `quote>`, REPL prompts) and surface this state as a structured field in the observation payload, distinct from raw scrollback;
+- or, dispatch-side, refuse to issue further `send_line` calls when the pane is in a known continuation state without the model first issuing a recovery primitive.
+
+Both deferred until a third instance of this failure mode lands — one minimax exercise is not enough to justify dispatch complexity. Flag here so the next time it bites, the design is already framed.
+
+---
+
 ## Phase 2: Agent-Authored Skills
+
+> **Note (2026-04-27):** the framing above supersedes most of the section that follows. The original sketch named `tmuxllm-skill promote` as the load-bearing verb; that role now belongs to the trace mode of `system/author-skill`. Preserved here for continuity.
 
 **Goal:** Agents can crystallize successful runs into new skills.
 

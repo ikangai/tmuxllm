@@ -112,11 +112,18 @@ bundled code (`run.sh`, helpers), packaged on the same shell+filesystem
 substrate the rest of tmuxllm rides on. The spec is the source of truth;
 the code is whatever shell glue the skill needs.
 
-**Where skills live:**
+**Where skills live** (lowest precedence first; later wins on name conflict):
 
 - `src/tmuxllm/skills/<name>/` — bundled (ships with the package)
 - `$XDG_DATA_HOME/tmuxllm/skills/<name>/` — user-installed (overrides bundled)
-- `$TMUXLLM_SKILLS_DIR` — explicit override, used in tests
+- `./.tmuxllm/skills/<name>/` — project-local (overrides user, relative to cwd)
+- `$TMUXLLM_SKILLS_DIR` — explicit override of all of the above, used in tests
+
+**Namespaced names.** Skill names can contain slashes (`system/author-skill`,
+`email/send-via-mutt`). On disk this maps to nested directories.
+`discover_skills()` walks the tree: a directory containing `SKILL.md` is
+a skill (recursion stops there — its subdirectories are scripts/refs/
+roles); a directory without `SKILL.md` is a namespace (recurse).
 
 **CLI verbs** (entry point `tmuxllm-skill = "tmuxllm.skill_cli:main"`):
 
@@ -125,6 +132,7 @@ tmuxllm-skill list                       # name + description for each skill
 tmuxllm-skill read <name>                # print the SKILL.md
 tmuxllm-skill run <name> [args...]       # run.sh if present, else tmuxllm --json with body+args as goal
 tmuxllm-skill run <name> --dry-run [args...]   # print the resolved command without executing
+tmuxllm-skill init [--project]           # create user library + staging dirs (idempotent)
 ```
 
 `run` execs the skill's `run.sh` with forwarded args when present; otherwise
@@ -132,9 +140,14 @@ it constructs a goal from the SKILL.md body + args and shells out to
 `tmuxllm --json`. Prompt-only skills therefore consume LLM tokens via the
 configured profile on every invocation.
 
-**Bundled skills:** `codebase-trio` (three-agent codebase journal —
-writer/critic/editor over FIFOs+files) is the first. Invoke with
-`tmuxllm-skill run codebase-trio`.
+**Bundled skills:**
+- `codebase-trio` (reformed 2026-04-27) — two-agent codebase journal
+  (writer + reviewer) over a deterministically pre-computed context
+  bundle. `tmuxllm-skill run codebase-trio`.
+- `dev-env-setup` — pure-shell venv + editable install + pytest. Zero
+  LLM calls. Asymptotic limit case of full crystallisation.
+- `system/author-skill` — bootstrap skill: authors other skills.
+  v0 prose-only, human-in-the-loop at every refinement.
 
 **Architecture plan:** `docs/plans/2026-04-26-skills-architecture.md` —
 detailed Phase 1 task breakdown, roadmap for Phases 2-6 (agent-authored
@@ -166,7 +179,7 @@ skills, MCP-via-CLI, persistent multi-agent, full recursion, audit).
 
 ### Security
 
-LLM gets arbitrary shell access through `send_text` / `send_key`. Sandboxing (container,
+LLM gets arbitrary shell access through `send_text` / `send_key` / `send_line`. Sandboxing (container,
 dedicated tmux server, user namespace) is the deployer's responsibility, not the
 library's. Plan docs and the eventual README should say so prominently.
 
