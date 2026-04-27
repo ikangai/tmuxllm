@@ -257,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("goal", help="Natural-language goal the agent should pursue.")
     p.add_argument(
         "--profile",
-        default=os.environ.get("TMUXLLM_PROFILE", "claude-opus"),
+        default=os.environ.get("TMUXLLM_PROFILE", "openrouter-gemini-3.1-flash-lite"),
         help=(
             "Provider profile: short name of a bundled profile "
             f"({', '.join(list_bundled_profiles())}) or a path to a YAML "

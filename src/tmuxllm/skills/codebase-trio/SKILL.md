@@ -57,7 +57,7 @@ tmuxllm-skill run codebase-trio
 
 Env vars (override defaults):
 
-- `TMUXLLM_PROFILE` — provider profile (default: `claude-opus`)
+- `TMUXLLM_PROFILE` — provider profile (default: `openrouter-gemini-3.1-flash-lite`)
 - `REPO` — codebase to analyse (default: `$PWD`)
 - `WS` — workspace dir (default: `/tmp/codebase-trio`)
 - `JOURNAL` — journal output dir (default: `$HOME/.local/share/tmuxllm/journal`)

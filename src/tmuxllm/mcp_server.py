@@ -220,7 +220,7 @@ async def shell_wait(
 async def run_task(
     goal: str,
     cwd: str | None = None,
-    profile: str = "claude-opus",
+    profile: str = "openrouter-gemini-3.1-flash-lite",
     timeout_s: float = 300.0,
 ) -> dict[str, Any]:
     """Delegate a full shell task to tmuxllm's internal agent loop.
@@ -234,13 +234,15 @@ async def run_task(
     to orchestrate every shell_run / shell_observe yourself.
 
     Requires the profile's provider credentials in the server's env
-    (e.g. ANTHROPIC_API_KEY for `claude-opus`). The server — not the
-    calling agent — pays the LLM bill for the delegated work.
+    (e.g. OPENROUTER_API_KEY for the default `openrouter-gemini-3.1-flash-lite`,
+    ANTHROPIC_API_KEY for `claude-opus`). The server — not the calling
+    agent — pays the LLM bill for the delegated work.
 
     Args:
         goal: Natural-language description of what to accomplish.
         cwd: Working directory for the spawned shell (default: server's CWD).
-        profile: Provider profile name (short form, e.g. "claude-opus"
+        profile: Provider profile name (short form, e.g.
+            "openrouter-gemini-3.1-flash-lite", "claude-opus",
             "openrouter-sonnet") or absolute path to a YAML profile.
         timeout_s: Hard wall-clock cap. Returns status="timeout" if the
             inner loop doesn't finish in time. Choose generously —

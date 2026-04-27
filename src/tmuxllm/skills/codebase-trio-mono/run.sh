@@ -15,7 +15,7 @@
 #   tmuxllm-skill run codebase-trio-mono
 #
 # Env vars:
-#   TMUXLLM_PROFILE   provider profile (default: claude-opus)
+#   TMUXLLM_PROFILE   provider profile (default: openrouter-gemini-3.1-flash-lite)
 #   REPO              codebase to analyse (default: $PWD)
 #   WS                workspace dir (default: /tmp/codebase-trio-mono)
 #   JOURNAL           journal output dir (default: $HOME/.local/share/tmuxllm/journal)
@@ -25,7 +25,7 @@
 
 set -euo pipefail
 
-PROFILE="${TMUXLLM_PROFILE:-claude-opus}"
+PROFILE="${TMUXLLM_PROFILE:-openrouter-gemini-3.1-flash-lite}"
 REPO="${REPO:-$PWD}"
 WS="${WS:-/tmp/codebase-trio-mono}"
 JOURNAL="${JOURNAL:-$HOME/.local/share/tmuxllm/journal}"

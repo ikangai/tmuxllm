@@ -27,7 +27,7 @@
 #   tmuxllm-skill run codebase-trio
 #
 # Env overrides:
-#   TMUXLLM_PROFILE   provider profile (default: claude-opus)
+#   TMUXLLM_PROFILE   provider profile (default: openrouter-gemini-3.1-flash-lite)
 #   REPO              codebase to analyse (default: $PWD)
 #   WS                workspace dir (default: /tmp/codebase-trio)
 #   JOURNAL           journal output dir (default: $HOME/.local/share/tmuxllm/journal)
@@ -38,7 +38,7 @@
 set -euo pipefail
 
 WS="${WS:-/tmp/codebase-trio}"
-PROFILE="${TMUXLLM_PROFILE:-claude-opus}"
+PROFILE="${TMUXLLM_PROFILE:-openrouter-gemini-3.1-flash-lite}"
 REPO="${REPO:-$PWD}"
 JOURNAL="${JOURNAL:-$HOME/.local/share/tmuxllm/journal}"
 DATE=$(date +%Y-%m-%d)
