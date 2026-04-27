@@ -1538,6 +1538,49 @@ Open-heredoc / open-REPL / open-TUI states share a structural property: the prom
 
 Both deferred until a third instance of this failure mode lands — one minimax exercise is not enough to justify dispatch complexity. Flag here so the next time it bites, the design is already framed.
 
+### Role lenses — substrate-purity demo (2026-04-27)
+
+Phase 2 implementation order item 7 ("role lenses — convention for substrate-pure role loading via `cat $SKILL_DIR/roles/X.md` from the pane") landed as the bundled skill `codebase-trio-mono`. Same task as `codebase-trio` (one journal entry), same context bundle (shared `prepare_context.sh`), but ONE tmuxllm process performs writer + reviewer roles in sequence, loading each role brief from `roles/<role>.md` mid-conversation.
+
+**Substrate-purity claim: empirically validated.** Single Gemini Flash Lite run, 14 decisions:
+
+```
+→ send_line text='cat $SKILL_DIR/roles/writer.md'    # role 1 loaded
+... draft work ...
+→ send_line text='ls -l $WS/draft.md && echo drafted'
+→ send_line text='cat $SKILL_DIR/roles/reviewer.md'  # role 2 loaded — substrate-pure transition
+... validate work ...
+→ send_line text='ls -l $WS/final.md && echo published'
+→ done summary='published: The Epoch-Bound Reasoning Loop\n(validated: 3 confirmed, 0 adjusted)' exit_status='success'
+```
+
+The agent literally `cat`s the next role brief from the filesystem. No framework concept of "role" — it's a markdown file the agent reads when its current role finishes. This is the substrate-purity claim made concrete.
+
+**Cost comparison: pair beats mono on Gemini Flash Lite (no caching).** Same task, same profile, same REPO:
+
+| | mono (1 conv, 2 roles) | pair (2 procs, 1 role each) |
+|---|---|---|
+| decisions | 14 | 11 |
+| input_tokens | 261,183 | 156,287 |
+| output_tokens | 1,048 | 1,015 |
+| cache_read_tokens | 0 | 0 |
+| billable | 262,231 | 157,302 |
+| validation | 3/3 confirmed | 4/4 confirmed |
+| outcome | success | success |
+| journal entry | "The Epoch-Bound Reasoning Loop" | "The Epochal Invariant: Race Reconciliation as State Sequencing" |
+
+Pair wins by ~1.67× on billable tokens. Both entries are comparable in quality (same architectural pattern surfaced, both cite real `file:line`).
+
+**Why pair wins on this profile.** Each decision pays for the entire prior conversation as input. In pair, the writer's conversation ends before the reviewer's begins — the reviewer pays a fresh ~32K bundle but not the writer's 14 prior decisions. In mono, every reviewer-phase decision pays for the writer-phase context PLUS the reviewer's ongoing work. Without prompt caching, the writer-phase context is re-billed at every reviewer decision. Conversation length is a quadratic-ish cost driver.
+
+**Why this may flip on caching-capable providers.** On Sonnet (or any provider with prompt caching), the bundle and writer-phase prefix are stable across reviewer-phase decisions and would hit the cache at ~10% billing. Mono's quadratic input cost collapses. The relative ordering of mono vs. pair is therefore likely **provider-dependent, not architecturally determined** — a result that's interesting in its own right.
+
+Hypothesis (untested): on Sonnet 4.5 with prompt_caching=true, mono ≤ pair on billable tokens, because the caching layer absorbs the conversation-length tax that hurts mono on Gemini. Falsifiable with one Sonnet A/B run (~$0.20-1.00 per arm). Deferred until a real workload demands it; the substrate-purity claim does not depend on this comparison.
+
+**Quality dimension is n=1 noisy.** Both entries are good; the pair version is slightly more polished and has one more citation. Could be model variance, could be the no-bias-toward-self benefit pair is supposed to have. To trust this dimension would need n≥3 with the same seed, or a rubric-scored qualitative review. Not paying for that now.
+
+**Recommendation.** Keep both skills bundled. Use `codebase-trio` as the cost-cheaper default for Gemini-class providers; recommend `codebase-trio-mono` only when the caller wants to test or use the in-conversation-role pattern (e.g. on Sonnet, or on a task where the reviewer benefits from full visibility into the writer's reasoning). Document the provider-dependence rather than picking a winner.
+
 ---
 
 ## Phase 2: Agent-Authored Skills
