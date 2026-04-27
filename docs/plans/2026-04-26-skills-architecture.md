@@ -1727,28 +1727,189 @@ XDG_RUNTIME_DIR is the Linux convention for ephemeral per-user state; the fallba
 
 ## Phase 5: Full Recursion (Skills Creating Agents)
 
-**Goal:** Make the recursion concrete — `tmuxllm spawn` is itself a skill, `tmuxllm-skill new` is a skill, skills compose.
+> **Status (2026-04-27): planned in detail.** Original sketch preserved at the
+> end of this section; the body below replaces it with a concrete plan that
+> incorporates Phase 4's persistent-agent infrastructure and adds the
+> persistent root agent as an explicit Phase 5 piece.
 
-**Why next:** Validates the architectural thesis (self-similarity). Once Phase 2 + Phase 4 land, this is mostly a packaging exercise: ship a `spawn-agent` skill that calls the spawn primitives, ship a `new-skill` skill that calls the promote primitive, ship a `compose` helper that lets skills invoke other skills cleanly.
+### Goal
 
-**Capability declarations:** add `capabilities:` to SKILL.md frontmatter. Skill loader enforces — refuses to invoke a skill that exceeds the granted capability set. (Initial enforcement: warn-only; hard-fail in Phase 6 with sandboxing.)
+Validate the architectural recursion empirically: skills can spawn agents,
+agents can invoke skills, the system has a persistent "init" identity (the
+root agent) that holds session-spanning context. After Phase 5, the answer
+to "create me a calendar agent" is a one-liner that goes through bundled
+machinery rather than ad-hoc shell.
 
-**Example (Phase 5 demo):** A user asks Claude Code via the tmuxllm skill: "set up an email agent and have it find unanswered customer emails from the last week."
+### Pieces
 
-- Claude invokes `tmuxllm-skill run spawn-agent --type=email`.
-- `spawn-agent` skill picks the email template, spawns the agent.
-- Claude (or the spawned agent) then calls `tmuxllm send email "find unanswered customer emails from last week"`.
-- Email agent uses `mutt` / IMAP / etc. via shell.
-- Result via outbox.
+**1. `system/spawn-agent` skill** — the canonical, discoverable way to
+spawn a persistent agent. Bundled. v0 is a thin wrapper around
+`tmuxllm spawn` that takes (`name`, `profile`, optional `bootstrap_goal`),
+validates, spawns, optionally drops the bootstrap task in the inbox.
+Adds zero capability over the existing CLI verb but gets agent creation
+into `tmuxllm-skill list` and crystallizes the pattern "skills create
+agents." The trace of running this skill becomes input material for
+Phase 5b's archetype generation.
 
-**Tests:**
-- Recursion: skill A calls skill B; verify capability checks compose.
-- Capability enforcement: a skill without the `spawn` capability cannot spawn agents (warning in Phase 5; error in Phase 6).
-- Composition: skill C orchestrates A + B; verify per-skill token accounting.
+**2. `system/spawn-archetype` skill** — picks a known role template,
+personalizes it from user input, spawns. Each archetype lives at
+`system/spawn-archetype/archetypes/<name>.md`:
 
-**Estimate:** 6 tasks, ~4 days.
+```
+src/tmuxllm/skills/system/spawn-archetype/
+  SKILL.md
+  archetypes/
+    calendar.md     # role description, recommended profile, persona
+    email.md
+    code-review.md
+    monitor.md
+    scheduler.md
+```
 
-**Plan in detail when:** Phase 2 and Phase 4 both land.
+The archetype `.md` is *substrate-pure*: it's markdown the LLM reads, not
+framework code. The skill `cat`s the chosen archetype, asks the user the
+domain questions it identifies (e.g., calendar.md says "ask: which gcal
+account, which timezone"), composes a per-agent persona, then spawns
+with that persona installed.
+
+**3. Per-agent persona file** — supervisor reads
+`<agent-dir>/AGENTS.md` if present and prepends it to the default
+system prompt for every task. Lets archetypes write a role-shaped
+persona to the agent's runtime dir at spawn time without any new API
+in `tmuxllm` core. File-convention only:
+
+```
+$XDG_RUNTIME_DIR/tmuxllm/agents/<name>/
+  AGENTS.md           # ← new in Phase 5; read by supervisor task runner
+  inbox/, outbox/, ... # existing Phase 4 layout
+```
+
+When `<agent-dir>/AGENTS.md` is missing, the existing `cli._compose_root_agent_prompt`
+flow (default + bundled AGENTS.md + skill inventory) still applies — same
+as today.
+
+**4. Root agent (opt-in, persistent)** — special agent name `root`.
+Spawned manually via `tmuxllm spawn root --profile claude-opus`. Two
+distinguishing properties:
+
+- **Auto-routing in `cli.main`:** the `tmuxllm <goal>` no-match path
+  changes from "fall through to ephemeral fresh agent" to
+  "if `is_supervisor_alive('root')`, `tmuxllm send root <goal>` and
+  `tmuxllm wait`; else ephemeral as today." Backward-compatible: the
+  persistent root opts in by being spawned. Without it, behavior is
+  unchanged.
+- **Synchronous send-and-wait wrapper:** `tmuxllm send root <goal> --wait`
+  bundles send + wait + print-result so the routing path can give the
+  user a synchronous experience even when the work happened in a
+  separate process.
+
+The Unix mapping the plan doc already names becomes structural: `tmuxllm
+<goal>` is `sh <command>`; the root agent is the always-on shell that
+holds context across calls; specialists are spawned subprocesses.
+
+**5. `tmuxllm send --wait` synchronous mode** — small CLI extension to
+the existing `cmd_send`. After writing the inbox envelope and signaling
+the FIFO, optionally poll the outbox (existing `cmd_wait` logic) and
+print the result envelope. One flag, no new code paths. Used by:
+
+- The cli.main root-routing path (above)
+- Scripts that want sync semantics from a persistent agent
+
+**6. Capability declarations (warn-only)** — `capabilities:` field in
+SKILL.md frontmatter:
+
+```yaml
+---
+name: system/spawn-agent
+description: ...
+capabilities: [shell, agent-spawn]
+---
+```
+
+Phase 5 only adds the *field* and a discovery-time warning when:
+- a skill declares an unknown capability (typo guard)
+- a skill uses a capability it didn't declare (e.g. shells out to
+  `tmuxllm spawn` without `agent-spawn` capability)
+
+The latter requires the skill loader to know which CLI verbs map to
+which capabilities — a small static table for v0. Hard enforcement
+(refuse to invoke) is deferred to Phase 6.
+
+### Composition example (Phase 5 demo)
+
+User: "set up a calendar agent and tell me what's on my schedule next week."
+
+1. Dispatch maps the intent to `system/spawn-archetype` (via "calendar"
+   keyword + the bundled archetype file naming itself).
+2. `spawn-archetype` reads `archetypes/calendar.md`, asks the user
+   which calendar service (gcal / Apple / outlook), composes the
+   persona, calls `system/spawn-agent` to do the actual spawn (skill
+   invokes skill — recursion).
+3. `spawn-agent` runs `tmuxllm spawn calendar --profile claude-opus`,
+   writes `<agent-dir>/AGENTS.md` from the composed persona, drops
+   the user's goal in the inbox via `tmuxllm send calendar "<goal>"`.
+4. Calendar agent runs gcal CLI, observes output, writes the answer to
+   outbox.
+5. The wait completes; user sees the schedule summary.
+
+The whole flow is bundled-skill driven; the user's intent went through
+dispatch → skill → skill → agent → skill (gcal) → result.
+
+### Tests
+
+- spawn-agent: discovery, dry-run, end-to-end against real tmux + a
+  fake supervisor (existing fake-binary-on-PATH pattern from Phase 4)
+- spawn-archetype: each bundled archetype produces a plausible
+  `<agent-dir>/AGENTS.md` when run with seed inputs
+- supervisor: reads `<agent-dir>/AGENTS.md` and threads it through to
+  the per-task `tmuxllm --pane` invocation
+- cli.main root-routing: with root alive, intent goes via send/wait;
+  without root, ephemeral fresh agent (unchanged)
+- `tmuxllm send --wait`: round-trip sync semantics
+- capability declarations: unknown-capability warning, undeclared-use
+  warning
+
+### Estimate
+
+8 tasks, ~3 days. Phase 4 did most of the spawn / send / wait /
+kill plumbing; Phase 5 is mostly composition + persona-file convention
++ the auto-routing branch in cli.main.
+
+### Deliberately deferred to Phase 5b / 6
+
+- **Auto-spawning root** on first `tmuxllm <goal>`. Phase 5 = explicit
+  spawn. Auto would be a separate increment once the explicit flow has
+  bake time.
+- **Root self-mutating its AGENTS.md** — the architecturally interesting
+  "I keep doing this, let me capture it" loop. Phase 5b territory; needs
+  the trace-→-skill flow from `system/author-skill` to be more battle-
+  tested first.
+- **Capability hard-enforcement / sandbox.** Phase 6.
+- **Cross-agent delegation** (root sending to specialists mid-task,
+  composing their results). Each task in v0 runs to done() before the
+  next; orchestration happens at the routing layer, not inside an
+  agent's reasoning.
+- **`system/new-skill` mentioned in the original sketch** — already
+  effectively delivered by `system/author-skill` in Phase 2; the
+  original plan named it before that landed.
+
+### Original sketch (preserved for diff visibility)
+
+> **Goal:** Make the recursion concrete — `tmuxllm spawn` is itself a
+> skill, `tmuxllm-skill new` is a skill, skills compose.
+>
+> **Why next:** Validates the architectural thesis (self-similarity).
+> Once Phase 2 + Phase 4 land, this is mostly a packaging exercise: ship
+> a `spawn-agent` skill that calls the spawn primitives, ship a
+> `new-skill` skill that calls the promote primitive, ship a `compose`
+> helper that lets skills invoke other skills cleanly.
+>
+> **Capability declarations:** add `capabilities:` to SKILL.md
+> frontmatter. Skill loader enforces — refuses to invoke a skill that
+> exceeds the granted capability set. (Initial enforcement: warn-only;
+> hard-fail in Phase 6 with sandboxing.)
+>
+> **Estimate:** 6 tasks, ~4 days.
 
 ---
 
