@@ -1616,32 +1616,130 @@ Hypothesis (untested): on Sonnet 4.5 with prompt_caching=true, mono ≤ pair on 
 
 ---
 
-## Phase 3: MCP-via-CLI Integration
+## Phase 3: External Service Integration (CLI-first; MCP-as-CLI-wrapper)
 
-**Goal:** Skills call MCP servers as shell pipelines, not LLM-mediated tool calls.
+> **Direction (2026-04-27):** CLI-first. tmuxllm's tool surface is the
+> shell, full stop — agents call binaries, not MCP. When a service we
+> need has a first-party CLI (and most do — Google Workspace covers
+> calendar/gmail/drive/sheets, GitHub has `gh`, Slack has `slack-cli`,
+> Datadog has `dog`/`datadog-ci`, etc.), use it directly. When it
+> doesn't, write a *thin* CLI wrapper around the MCP server so the
+> agent still calls a binary. The agent never sees MCP.
 
-**Why next:** Removes the LLM from the deterministic plumbing of every workflow. Composes naturally with skills (skill code = pipeline of CLI invocations).
+### Goal
 
-**New (or wrap-existing) CLI:** `tmuxllm-mcp-call <server> <tool> [--arg key=value ...]` — invokes one MCP tool, returns JSON on stdout.
+Make external services accessible as shell pipelines so skills can
+compose them deterministically without putting the LLM in the loop for
+plumbing. Empirically: Phase 1's `codebase-trio` reform showed an 8.4×
+amortization win precisely by lifting deterministic work out of the
+LLM's tool-call path; Phase 3 generalizes that to external services.
 
-The mcpx-cli project already does this; the question is whether to depend on it, vendor it, or write a thin shim. Decision deferred.
+### Integration precedence
 
-**Example (Phase 3 demo):** A `weekly-ops-report` skill that:
-- Calls `tmuxllm-mcp-call datadog list_events --since=-7d` (deterministic)
-- Pipes JSON through `jq` (deterministic)
-- Hands the filtered list to a 1-shot tmuxllm invocation for narrative summary (LLM-mediated)
-- Posts via `tmuxllm-mcp-call slack post --channel=ops` (deterministic)
+When wiring a new service into a skill, choose in order:
 
-The LLM is invoked exactly once, for the narrative — not for each MCP call.
+1. **Native first-party CLI** — `gcalcli`, `gh`, `slack-cli`, `aws`,
+   `gcloud`, `kubectl`, `jq`, `datadog-ci`. Already on PATH (or trivial
+   to install), already authenticated via standard mechanisms, already
+   debuggable with `--help`. The substrate-pure choice. **Default.**
+2. **CLI built on a vendor SDK** — `python -m my_module --json` shim
+   when option 1 doesn't exist for the specific operation needed. Same
+   shape from the agent's view: argv in, JSON out.
+3. **MCP-via-CLI wrapper** — when the only existing integration is an
+   MCP server, write a thin wrapper that exposes its tools as CLI
+   verbs:
 
-**Tests:**
-- Unit: CLI call → MCP server (mocked stdio).
-- Integration: real MCP server (lightweight one, e.g. echo).
-- E2E: end-to-end weekly-ops-report skill against staged Datadog/Slack mocks.
+   ```
+   tmuxllm-mcp-call <server> <tool> [--arg key=value ...]
+                                            → JSON on stdout
+   ```
 
-**Estimate:** 5 tasks, ~3 days.
+   Same agent contract as native CLIs: a binary that takes args and
+   prints structured output. The MCP machinery is invisible above the
+   wrapper.
+4. **Direct MCP from agent** — explicitly *not* supported. Putting MCP
+   on the agent's tool surface would mean two competing surfaces (shell
+   + MCP), which dilutes the "shell is the tool" architecture and
+   doubles the failure-mode surface.
 
-**Plan in detail when:** Phase 2 lands AND we have at least one real MCP-server integration in production use.
+The wrapper for option 3 is the only new code Phase 3 strictly requires.
+Options 1-2 are about discovering and documenting the right CLIs to use,
+not building infrastructure.
+
+### `tmuxllm-mcp-call` design
+
+Conservative scope:
+- Reads MCP server registrations from
+  `$XDG_CONFIG_HOME/tmuxllm/mcp-servers.toml` (or similar)
+- Invokes one tool, returns JSON on stdout, exits with appropriate
+  status code
+- No multi-call sessions, no streaming, no LLM mediation — those would
+  re-invent the agent loop on the wrong layer
+
+Decision still open: depend on `mcpx-cli` (active project, well-
+maintained, would be just a shell wrapper around it), vendor it, or
+write our own ~200-line shim. Probably depend, with a `tmuxllm-mcp-call`
+shim that's argv-compatible so swapping later is invisible to skills.
+
+### Worked example: weekly-ops-report
+
+Original sketch used Datadog + Slack via two `tmuxllm-mcp-call`s. Updated
+shape, in precedence order:
+
+```
+# 1. Native CLIs where available
+gh issue list --label=incident --json number,title,createdAt
+datadog-ci dora --since=7d --json
+slack-cli message send --channel ops "..."
+
+# 3. Wrapper only when no native CLI exists for the specific op
+tmuxllm-mcp-call notion query-database <id> --filter '{"week": "current"}'
+```
+
+The skill is still a shell pipeline. The LLM is still invoked once for
+the narrative. The substrate is still shell. Phase 3 just adds option
+3 as a fallback so the substrate covers everything, not just things with
+existing CLIs.
+
+### Example archetypes (Phase 5 hands these to spawn-archetype)
+
+Each Phase 5 archetype names the CLI(s) the agent will use. Sample
+mapping for the most likely first archetypes:
+
+| archetype | first-party CLI(s) | MCP-wrapper fallback |
+|---|---|---|
+| `calendar` | `gcalcli` (Google Calendar) | — |
+| `email` | `mutt` / `himalaya` / `gmail-cli` | gmail MCP if user prefers |
+| `code-review` | `gh` (GitHub) | — |
+| `monitor` | service-specific (`datadog-ci`, `kubectl`) | — |
+| `scheduler` | `at` / `crontab` / launchd | — |
+
+Google Workspace specifically: full CLI coverage exists. `gcalcli` for
+Calendar, `gmail-cli`/`himalaya` for Gmail, `gdrive` for Drive, `gam`
+for admin. No MCP needed for the canonical Workspace archetypes.
+
+### Tests
+
+- `tmuxllm-mcp-call`: unit (mock stdio MCP server), integration (real
+  echo-server MCP), CLI ergonomics (argv → JSON shape)
+- Skill that mixes native CLI + MCP wrapper in one pipeline
+- Authentication discovery: skill warns if a referenced CLI isn't on
+  PATH or isn't authenticated (links to existing `auth_required`
+  pattern from `c4cedd9`)
+
+### Estimate
+
+3-5 tasks, ~2 days (lower than original 3-day estimate because we're
+not building MCP semantics — just a thin wrapper + documentation of
+which CLIs to use for which services).
+
+### Plan in detail when
+
+Phase 5 is in flight AND we have at least one archetype that
+genuinely needs an MCP-wrapped service (i.e., wants something with
+no native CLI). Until then, Phase 5 archetypes use option 1 directly
+and Phase 3 stays scoped at "we'll add the wrapper when we hit the
+first thing that needs it."
 
 ---
 
