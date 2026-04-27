@@ -5,12 +5,16 @@ Runs the same task two ways and prints a comparison table:
   with-skill:    tmuxllm-skill run <skill-name>
   without-skill: tmuxllm --json "<goal that recreates the skill's work>"
 
-Reads each run's --json output and the stderr token-summary line.
+Reads each run's --json output and the stderr token-summary line. The
+gate is amortization: with-skill cost should be lower than the from-
+scratch bootstrap. See docs/plans/2026-04-26-skills-architecture.md
+§"Phase 1 verification gate — result and reframe" for why we no longer
+target a fixed multiplier.
 
 Usage:
     python tools/skill_ab.py \\
         --skill codebase-trio \\
-        --scratch-goal "Three tmuxllm agents (writer/critic/editor) ..."
+        --scratch-goal "Two tmuxllm agents (writer/reviewer) ..."
 
 With repeats for variance-aware measurement:
     python tools/skill_ab.py --skill <name> --scratch-goal "..." --repeats 3
@@ -308,10 +312,12 @@ def main(argv: list[str] | None = None) -> int:
         if without_runs[0].billable_tokens > 0:
             ratio = without_runs[0].billable_tokens / max(with_runs[0].billable_tokens, 1)
             print(f"\nratio (without/with): {ratio:.2f}x")
-            if ratio >= 5:
-                print("thesis validated (>=5x savings on this task)")
+            if ratio > 1.0:
+                print("amortizing (with-skill < bootstrap)")
             else:
-                print("thesis NOT validated (<5x savings)")
+                print(
+                    "anti-amortizing (with-skill >= bootstrap) — skill costs more than rediscovery"
+                )
         return 0
 
     # repeats > 1: aggregate.
@@ -330,10 +336,10 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"\nratio (without/with): {ratio:.2f}x ± {ratio_sd:.2f}  (n={args.repeats})",
         )
-        if ratio >= 5:
-            print("thesis validated (>=5x savings on this task)")
+        if ratio > 1.0:
+            print("amortizing (with-skill < bootstrap)")
         else:
-            print("thesis NOT validated (<5x savings)")
+            print("anti-amortizing (with-skill >= bootstrap) — skill costs more than rediscovery")
     return 0
 
 

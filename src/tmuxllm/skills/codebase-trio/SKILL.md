@@ -64,10 +64,12 @@ Env vars (override defaults):
 
 ## What this skill encapsulates
 
-- The 2-FIFO linear handoff topology (writer → critic → editor)
-- Per-agent goal prompts with the "echo signaled" / "echo published"
-  visible-completion cue (avoids the editor-exits-too-eagerly deadlock)
-- Per-agent session logs at `$WS/{writer,critic,editor}.jsonl`
+- The pre-computed context bundle (`prepare_context.sh`) that lifts
+  deterministic codebase enumeration out of every agent loop
+- The 1-FIFO writer → reviewer handoff with the "echo signaled" /
+  "echo published" visible-completion cue (avoids the reviewer-exits-
+  too-eagerly deadlock)
+- Per-agent session logs at `$WS/{writer,reviewer}.jsonl`
 - Idempotent journal output to `$JOURNAL/$(date +%Y-%m-%d).md`
 
 ## Pitfalls
@@ -116,47 +118,49 @@ accumulate one entry per day.
 ## Channel
 
 ```
-$WS/draft.md      ← writer writes; critic + editor read
-$WS/critique.md   ← critic writes; editor reads
-$WS/final.md      ← editor writes (the journal entry)
-$WS/wr2cr (FIFO)  ← writer signals "draft ready"
-$WS/cr2ed (FIFO)  ← critic signals "critique ready"
+$WS/context.md    ← prepare_context.sh writes; both agents read
+$WS/draft.md      ← writer writes; reviewer reads
+$WS/final.md      ← reviewer writes (the journal entry)
+$WS/wr2rv (FIFO)  ← writer signals "draft ready"
 ```
 
-Topology: linear handoff. Writer → critic → editor → exit. Each agent
-signals the next and exits when its own work is done. The trailing
-`&& echo signaled` (or `&& echo published` for the editor) cue is what
-keeps the LLM from exiting before the FIFO write actually lands.
+Topology: linear handoff. Writer → reviewer → exit. The trailing
+`&& echo signaled` (writer) and `&& echo published` (reviewer) cues
+keep the LLM from exiting before the FIFO write or final-file write
+actually lands.
 
 ## What this exercises that 2-agent IPC doesn't
 
-- **Three concurrent reasoners.** Three tmuxllm processes, three tmux
-  servers, three independent settling loops. The only shared channel is
-  the filesystem.
+- **Hybrid deterministic + LLM pipeline.** Phase 0 is pure shell;
+  phases 1-2 are LLM-driven. The amortization win comes from the
+  shell phase doing work that's free for the shell and expensive for
+  the LLM (file enumeration, git log, pattern grep).
 - **Asymmetric roles via prompt alone.** Same model and profile; the
-  system prompts make them act as writer / critic / editor. The
-  framework doesn't know about "roles."
-- **Code-as-evidence loop.** The critic's value-add is *checking* the
-  writer's claims with `grep` / `git log` / `cat` — exactly the
-  shell-driving capability tmuxllm exists for, applied to a meta task.
+  system prompts make them act as writer / reviewer. The framework
+  doesn't know about "roles."
+- **Code-as-evidence loop.** The reviewer's value-add is *checking*
+  the writer's claims against the bundle and source files — exactly
+  the shell-driving capability tmuxllm exists for, applied to a meta
+  task.
 
 ## Variations
 
-- **Add a revision loop.** Editor writes `REVISE: <reason>` instead of
-  signing off; writer reads `$WS/feedback.md`, revises, re-signals
-  critic. Cap rounds in each prompt.
-- **Different specialisations.** Swap the critic for a "documentation
-  critic" (checks against README/CLAUDE.md), or add a fourth
-  "summariser" who produces a one-line tweet from the final entry.
-- **Different topology.** Hub-and-spoke (editor central, writer +
-  critic on rays) for parallel critic+writer dialogue. More FIFOs,
-  more potential for deadlock — start with the linear ring.
+- **Add a revision loop.** Reviewer writes `REVISE: <reason>` to a
+  feedback file instead of finalising; writer reads it, revises,
+  re-signals the reviewer. Cap rounds in each prompt.
+- **Different specialisations.** Swap "reviewer" for a "documentation
+  reviewer" (checks against README/CLAUDE.md), or add a third
+  "summariser" agent that produces a one-line tweet from the final
+  entry.
+- **Restore the third role.** If the validate vs. synthesize phases
+  benefit from separate conversations (e.g. for very large drafts),
+  split reviewer back into critic + editor with a second FIFO.
 
 ## Operational note for scheduled runs
 
 Wrap with `timeout 600` so a misbehaving agent doesn't deadlock the
-orchestrator (e.g. writer exits without signalling `wr2cr`, leaving
-critic blocked on `read`):
+orchestrator (e.g. writer exits without signalling `wr2rv`, leaving
+the reviewer blocked on `read`):
 
 ```sh
 timeout 600 tmuxllm-skill run codebase-trio
