@@ -22,14 +22,26 @@ from .providers import list_bundled_profiles, resolve_profile
 from .skills import SkillSpec, default_skill_dirs, discover_skills
 
 
-def _load_agents_md() -> str:
+def _load_agents_md(persona_override_path: Path | None = None) -> str:
     """Find and read AGENTS.md in precedence order.
 
-    Order: project (./AGENTS.md) → user (~/.config/tmuxllm/AGENTS.md) →
-    bundled (src/tmuxllm/AGENTS.md). Returns the first one found, or
-    empty string if none. The bundled default ships with the package
-    so a fresh install still has a sensible root-agent persona.
+    `persona_override_path` (Phase 5): an explicit path supplied by the
+    caller — typically `<agent-dir>/AGENTS.md` for a persistent
+    specialist agent. When set, it wins outright; the bundled root-agent
+    persona is skipped (a specialist's persona is its own, not the
+    root's). When None, fall back to the project/user/bundled precedence
+    that defines the root agent's voice.
+
+    Order:
+      0. `persona_override_path` (Phase 5 specialist-agent file)
+      1. project (./AGENTS.md)
+      2. user (~/.config/tmuxllm/AGENTS.md)
+      3. bundled (src/tmuxllm/AGENTS.md)
+
+    Returns the first one found, or empty string if none.
     """
+    if persona_override_path is not None and persona_override_path.is_file():
+        return persona_override_path.read_text()
     project = Path.cwd() / "AGENTS.md"
     if project.is_file():
         return project.read_text()
@@ -57,12 +69,20 @@ def _skill_inventory(skills: list[SkillSpec]) -> str:
     return "\n".join(lines)
 
 
-def _compose_root_agent_prompt(skills: list[SkillSpec]) -> str:
+def _compose_root_agent_prompt(
+    skills: list[SkillSpec],
+    persona_override_path: Path | None = None,
+) -> str:
     """Build the root agent's system prompt: default + AGENTS.md +
     skill inventory. Returns the composed string, suitable to pass as
-    AgentConfig.system_prompt."""
+    AgentConfig.system_prompt.
+
+    `persona_override_path` (Phase 5): when set, replace the bundled
+    AGENTS.md lookup with this file's content. Used by the persistent-
+    agent supervisor to thread `<agent-dir>/AGENTS.md` through to the
+    per-task tmuxllm invocation."""
     parts = [_DEFAULT_SYSTEM_PROMPT]
-    agents_md = _load_agents_md()
+    agents_md = _load_agents_md(persona_override_path)
     if agents_md:
         parts.append(agents_md.strip())
     inventory = _skill_inventory(skills)
@@ -318,6 +338,18 @@ def main(argv: list[str] | None = None) -> int:
             "execution. Auto-skipped when --json or --pane is set."
         ),
     )
+    p.add_argument(
+        "--agent-persona-file",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Replace the bundled root-agent AGENTS.md with the contents of "
+            "PATH. Used by the persistent-agent supervisor to thread the "
+            "specialist's persona (typically `<agent-dir>/AGENTS.md`) into "
+            "every per-task tmuxllm invocation. When set, the project / "
+            "user / bundled AGENTS.md precedence is bypassed."
+        ),
+    )
     args = p.parse_args(argv)
 
     # Discover skills once. Used both for dispatch (intent → skill
@@ -350,7 +382,8 @@ def main(argv: list[str] | None = None) -> int:
     # about to spawn is the "root agent" — its system prompt is
     # extended with AGENTS.md and the skill inventory so it can choose
     # to invoke a skill itself rather than do everything ad-hoc.
-    root_system_prompt = _compose_root_agent_prompt(skills)
+    persona_override = Path(args.agent_persona_file) if args.agent_persona_file else None
+    root_system_prompt = _compose_root_agent_prompt(skills, persona_override)
 
     owns_session = False
     if args.pane:

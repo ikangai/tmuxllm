@@ -64,6 +64,14 @@ def _default_runner(name: str, task: p.TaskEnvelope) -> dict:
         profile = profile_path.read_text().strip()
         if profile:
             cmd.extend(["--profile", profile])
+    # Phase 5: thread per-agent persona into the per-task tmuxllm call.
+    # If the agent dir contains an AGENTS.md, pass it as the agent's
+    # system-prompt persona override. Lets a spawn-archetype skill
+    # write a role-shaped persona to disk at spawn time and have it
+    # apply on every task without restart.
+    persona_path = p.agent_dir(name) / "AGENTS.md"
+    if persona_path.is_file():
+        cmd.extend(["--agent-persona-file", str(persona_path)])
     cmd.append(task.goal)
 
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)

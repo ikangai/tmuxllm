@@ -195,3 +195,73 @@ def test_supervise_raises_if_agent_dir_missing(runtime_dir):
 
     with pytest.raises(FileNotFoundError):
         ps.supervise("nonexistent", runner=runner, max_iterations=0, setup_signals=False)
+
+
+def test_default_runner_passes_agent_persona_file_when_present(agent_alpha, monkeypatch):
+    """Phase 5: when <agent-dir>/AGENTS.md exists, the default task
+    runner adds --agent-persona-file PATH to the tmuxllm invocation
+    so the per-task LLM call uses the specialist's persona."""
+    persona = p.agent_dir(agent_alpha) / "AGENTS.md"
+    persona.write_text("SPECIALIST PERSONA")
+    p.pane_file(agent_alpha).write_text("%0")
+    p.socket_file(agent_alpha).write_text("dummy-socket")
+
+    captured_cmds: list = []
+
+    def fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+
+        class R:
+            returncode = 0
+            stdout = (
+                '{"status":"success","summary":"ok","decisions":1,'
+                '"tokens":{"input_tokens":0,"output_tokens":0,'
+                '"cache_read_tokens":0,"cache_creation_tokens":0}}'
+            )
+            stderr = ""
+
+        return R()
+
+    monkeypatch.setattr(ps.subprocess, "run", fake_run)
+    result = ps._default_runner(
+        agent_alpha,
+        p.TaskEnvelope(id="t1", goal="g", created_at=0.0),
+    )
+    assert result["status"] == "success"
+    assert captured_cmds, "subprocess.run should have been called"
+    cmd = captured_cmds[0]
+    assert "--agent-persona-file" in cmd
+    assert str(persona) in cmd
+
+
+def test_default_runner_omits_persona_flag_when_file_absent(agent_alpha, monkeypatch):
+    """Without an AGENTS.md in the agent dir, --agent-persona-file must
+    NOT be passed — the per-task tmuxllm falls through to the normal
+    project / user / bundled precedence."""
+    p.pane_file(agent_alpha).write_text("%0")
+    p.socket_file(agent_alpha).write_text("dummy-socket")
+    # No AGENTS.md created.
+
+    captured_cmds: list = []
+
+    def fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+
+        class R:
+            returncode = 0
+            stdout = (
+                '{"status":"success","summary":"ok","decisions":1,'
+                '"tokens":{"input_tokens":0,"output_tokens":0,'
+                '"cache_read_tokens":0,"cache_creation_tokens":0}}'
+            )
+            stderr = ""
+
+        return R()
+
+    monkeypatch.setattr(ps.subprocess, "run", fake_run)
+    ps._default_runner(
+        agent_alpha,
+        p.TaskEnvelope(id="t2", goal="g", created_at=0.0),
+    )
+    assert captured_cmds
+    assert "--agent-persona-file" not in captured_cmds[0]

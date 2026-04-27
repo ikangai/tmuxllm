@@ -362,6 +362,105 @@ def test_heartbeat_event_clears_active_line(monkeypatch, capsys):
     assert hb._line_active is False
 
 
+def test_load_agents_md_persona_override_wins(tmp_path, monkeypatch):
+    """Phase 5: when an explicit persona path is supplied, it replaces
+    the project / user / bundled lookup. Used by the supervisor to
+    thread <agent-dir>/AGENTS.md into a specialist agent's system prompt."""
+    from tmuxllm.cli import _load_agents_md
+
+    # Set up the precedence chain so we can prove the override beats it.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    (tmp_path / "AGENTS.md").write_text("PROJECT")
+    user_dir = tmp_path / "xdg" / "tmuxllm"
+    user_dir.mkdir(parents=True)
+    (user_dir / "AGENTS.md").write_text("USER")
+
+    persona = tmp_path / "specialist-persona.md"
+    persona.write_text("SPECIALIST-MARKER")
+
+    assert _load_agents_md(persona) == "SPECIALIST-MARKER"
+    # Without the override, project wins (existing behaviour).
+    assert _load_agents_md() == "PROJECT"
+
+
+def test_load_agents_md_persona_override_missing_file_falls_through(tmp_path, monkeypatch):
+    """If the persona path is supplied but the file doesn't exist
+    (caller bug), fall through to the normal precedence rather than
+    return empty — empty would silently strip the AGENTS.md from the
+    composed prompt."""
+    from tmuxllm.cli import _load_agents_md
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    (tmp_path / "AGENTS.md").write_text("PROJECT-FALLBACK")
+
+    assert _load_agents_md(tmp_path / "nope.md") == "PROJECT-FALLBACK"
+
+
+def test_cli_agent_persona_file_threads_through_to_system_prompt(tmp_path, monkeypatch):
+    """End-to-end: --agent-persona-file PATH is read by the CLI and
+    threaded into the AgentConfig.system_prompt that the agent sees."""
+    from tmuxllm import cli as cli_mod
+    from tmuxllm.agent import AgentConfig, AgentResult
+    from tmuxllm.llm import UsageStats
+
+    skills_dir = _make_skill_dir(tmp_path, "x", "x desc")
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", skills_dir)
+    persona = tmp_path / "agent-persona.md"
+    persona.write_text("SPECIALIST-PERSONA-TOKEN")
+
+    captured: dict = {}
+
+    async def _fake_run(cfg: AgentConfig) -> AgentResult:
+        captured["system_prompt"] = cfg.system_prompt
+        return AgentResult(
+            status="success",
+            summary="ok",
+            total_usage=UsageStats(0, 0, 0, 0),
+            decisions=0,
+        )
+
+    def fake_spawn(_cwd):
+        return ("dummy-socket", "%0")
+
+    def fake_kill(*_args, **_kwargs):
+        class R:
+            returncode = 0
+
+        return R()
+
+    monkeypatch.setattr(cli_mod, "run_agent", _fake_run)
+    monkeypatch.setattr(cli_mod, "_spawn_session", fake_spawn)
+    monkeypatch.setattr(cli_mod.subprocess, "run", fake_kill)
+
+    rc = cli_mod.main(
+        [
+            "--no-dispatch",
+            "--agent-persona-file",
+            str(persona),
+            "do something",
+        ]
+    )
+    assert rc == 0
+
+    sp = captured["system_prompt"]
+    assert "SPECIALIST-PERSONA-TOKEN" in sp
+    # The bundled root-agent persona must NOT be in there — the override
+    # replaces it; specialists have their own persona.
+    assert "tmuxllm root agent" not in sp
+
+
+def test_cli_help_documents_agent_persona_file_flag():
+    r = subprocess.run(
+        [sys.executable, "-m", "tmuxllm.cli", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0
+    assert "--agent-persona-file" in r.stdout
+
+
 def test_cli_passes_composed_system_prompt_to_agent(tmp_path, monkeypatch):
     """End-to-end: cli.main should compose root_system_prompt with
     AGENTS.md + skills and hand it to AgentConfig.system_prompt."""
