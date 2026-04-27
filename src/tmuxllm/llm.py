@@ -2,13 +2,48 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterable, AsyncIterator, Mapping
+
+
+async def _iter_with_chunk_timeout(
+    stream: AsyncIterable[Any],
+    timeout_s: float | None,
+) -> AsyncIterator[Any]:
+    """Yield chunks from `stream`, ending the iteration if the gap
+    between chunks exceeds `timeout_s` seconds.
+
+    Defends against streaming providers that complete their response
+    on the upstream side but fail to close the local async iterator —
+    LiteLLM holds the connection open waiting for a tail chunk that
+    never arrives. Without this wrapper, `async for` blocks forever.
+
+    `timeout_s=None` disables the per-chunk timeout (callers who know
+    they'll never see this hang shape).
+
+    On timeout, exits the iteration cleanly. The downstream consumer
+    sees a normal end-of-stream and returns whatever it had accumulated
+    — typically a complete tool_use chunk emitted earlier in the stream.
+    """
+    if timeout_s is None:
+        async for chunk in stream:
+            yield chunk
+        return
+    aiter = stream.__aiter__()
+    while True:
+        try:
+            chunk = await asyncio.wait_for(aiter.__anext__(), timeout=timeout_s)
+        except StopAsyncIteration:
+            return
+        except TimeoutError:
+            return
+        yield chunk
 
 
 class CreditError(RuntimeError):
@@ -220,6 +255,16 @@ class LiteLLMClient:
     # Forwarded to OpenRouter as `extra_body={"provider": {"order": [...], ...}}`
     # — see Profile.provider_order. `None` = no preference.
     provider_order: list[str] | None = None
+    # Per-chunk inactivity timeout for the streamed response. LiteLLM's
+    # `timeout` kwarg covers request-headers latency, not the gap
+    # *between* chunks once streaming starts. Real-world incident:
+    # OpenRouter's Gemini endpoint completed a tool-call response in
+    # 662 ms but the SSE iterator never terminated — LiteLLM appeared
+    # to wait indefinitely for an upstream-side close that never came,
+    # while the agent's heartbeat ticked up forever. Capping the gap
+    # between chunks at 30 s detects that hang and gracefully ends the
+    # stream with whatever was already received.
+    stream_chunk_timeout_s: float | None = 30.0
 
     async def stream(
         self,
@@ -282,7 +327,7 @@ class LiteLLMClient:
         tool_name: str | None = None
         tool_args_buf = ""
 
-        async for chunk in resp:
+        async for chunk in _iter_with_chunk_timeout(resp, self.stream_chunk_timeout_s):
             if isinstance(chunk, dict):
                 yield chunk
                 continue
