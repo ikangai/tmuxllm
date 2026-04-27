@@ -1,4 +1,5 @@
 """Console entry point: `tmuxllm <goal>` drives a tmux pane with an LLM agent loop."""
+
 # ruff: noqa: T201, S603, S607  # print is the CLI UX; tmux is a hard dep with literal args
 from __future__ import annotations
 
@@ -13,8 +14,60 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .agent import AgentConfig, run_agent
+from .agent import _DEFAULT_SYSTEM_PROMPT, AgentConfig, run_agent
+from .dispatch import match_skill
 from .providers import list_bundled_profiles, resolve_profile
+from .skills import SkillSpec, default_skill_dirs, discover_skills
+
+
+def _load_agents_md() -> str:
+    """Find and read AGENTS.md in precedence order.
+
+    Order: project (./AGENTS.md) → user (~/.config/tmuxllm/AGENTS.md) →
+    bundled (src/tmuxllm/AGENTS.md). Returns the first one found, or
+    empty string if none. The bundled default ships with the package
+    so a fresh install still has a sensible root-agent persona.
+    """
+    project = Path.cwd() / "AGENTS.md"
+    if project.is_file():
+        return project.read_text()
+    xdg_config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    user = Path(xdg_config) / "tmuxllm" / "AGENTS.md"
+    if user.is_file():
+        return user.read_text()
+    bundled = Path(__file__).parent / "AGENTS.md"
+    if bundled.is_file():
+        return bundled.read_text()
+    return ""
+
+
+def _skill_inventory(skills: list[SkillSpec]) -> str:
+    """Render available skills as a one-line-per-skill block for the
+    root agent's system prompt. Sorted by name for determinism."""
+    if not skills:
+        return ""
+    lines = ["Available skills (run via `tmuxllm-skill run <name>`):"]
+    for s in sorted(skills, key=lambda x: x.name):
+        # Truncate descriptions to keep instruction-budget bounded —
+        # the LLM can `tmuxllm-skill read <name>` for full detail.
+        desc = s.description.split("\n", 1)[0][:160]
+        lines.append(f"- {s.name}: {desc}")
+    return "\n".join(lines)
+
+
+def _compose_root_agent_prompt(skills: list[SkillSpec]) -> str:
+    """Build the root agent's system prompt: default + AGENTS.md +
+    skill inventory. Returns the composed string, suitable to pass as
+    AgentConfig.system_prompt."""
+    parts = [_DEFAULT_SYSTEM_PROMPT]
+    agents_md = _load_agents_md()
+    if agents_md:
+        parts.append(agents_md.strip())
+    inventory = _skill_inventory(skills)
+    if inventory:
+        parts.append(inventory)
+    return "\n\n".join(parts)
+
 
 if TYPE_CHECKING:
     from .reasoner import Decision
@@ -28,15 +81,31 @@ def _spawn_session(cwd: str) -> tuple[str, str]:
     socket = f"tmuxllm-{uuid.uuid4().hex[:8]}"
     subprocess.run(
         [
-            "tmux", "-L", socket, "-f", "/dev/null",
-            "new-session", "-d", "-s", "t",
-            "-c", cwd, "-x", "120", "-y", "30",
+            "tmux",
+            "-L",
+            socket,
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "t",
+            "-c",
+            cwd,
+            "-x",
+            "120",
+            "-y",
+            "30",
         ],
         check=True,
     )
-    pane = subprocess.check_output(
-        ["tmux", "-L", socket, "display-message", "-p", "-t", "t", "#{pane_id}"],
-    ).decode().strip()
+    pane = (
+        subprocess.check_output(
+            ["tmux", "-L", socket, "display-message", "-p", "-t", "t", "#{pane_id}"],
+        )
+        .decode()
+        .strip()
+    )
     return socket, pane
 
 
@@ -85,12 +154,16 @@ def _run_agent_exit_code(cfg: AgentConfig, *, as_json: bool = False) -> int:
                 print(f"tmuxllm: {m}", file=sys.stderr)
         return 1
     if as_json:
-        print(json.dumps({
-            "status": result.status,
-            "summary": result.summary,
-            "decisions": result.decisions,
-            "tokens": result.total_usage.to_dict(),
-        }))
+        print(
+            json.dumps(
+                {
+                    "status": result.status,
+                    "summary": result.summary,
+                    "decisions": result.decisions,
+                    "tokens": result.total_usage.to_dict(),
+                }
+            )
+        )
     else:
         print(str(result))
     # Non-zero exit for non-success so shells / model tool-call wrappers
@@ -100,6 +173,17 @@ def _run_agent_exit_code(cfg: AgentConfig, *, as_json: bool = False) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Parse argv, spawn or attach to a tmux pane, and run the agent loop."""
+    # Pre-argparse intercept: `tmuxllm skill <verb> ...` proxies to
+    # tmuxllm-skill so the user only needs to remember one binary. This
+    # is the dual-surface CLI's "precise" leaf: `tmuxllm '<intent>'`
+    # routes via dispatch (humans), `tmuxllm skill <name>` runs by name
+    # (programs / power users).
+    effective_argv = sys.argv[1:] if argv is None else argv
+    if effective_argv and effective_argv[0] == "skill":
+        from .skill_cli import main as skill_main
+
+        return skill_main(effective_argv[1:])
+
     p = argparse.ArgumentParser(
         prog="tmuxllm",
         description="Drive a tmux pane toward a goal with an LLM agent loop.",
@@ -118,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
         "--pane",
         default=None,
         help="Drive an existing tmux pane instead of spawning one. "
-             "Use when you're already inside tmux and want to target a specific pane.",
+        "Use when you're already inside tmux and want to target a specific pane.",
     )
     p.add_argument(
         "--tmux-socket",
@@ -156,7 +240,51 @@ def main(argv: list[str] | None = None) -> int:
             "is invoking tmuxllm as a tool."
         ),
     )
+    p.add_argument(
+        "--no-dispatch",
+        action="store_true",
+        help=(
+            "Skip the intent → skill dispatch layer. By default, when "
+            "given a goal that strongly matches an installed skill's "
+            "name or description, tmuxllm dispatches to that skill "
+            "(equivalent to running `tmuxllm-skill run <name>`) instead "
+            "of spawning a fresh agent. --no-dispatch forces fresh-agent "
+            "execution. Auto-skipped when --json or --pane is set."
+        ),
+    )
     args = p.parse_args(argv)
+
+    # Discover skills once. Used both for dispatch (intent → skill
+    # routing) and for the root agent's skill inventory in its system
+    # prompt. Defensive try/except: a malformed SKILL.md must not
+    # break the CLI for unrelated invocations.
+    try:
+        skills = discover_skills(default_skill_dirs())
+    except Exception:  # pragma: no cover - defensive
+        skills = []
+
+    # Intent dispatch: route to a skill when one strongly matches the
+    # goal. Auto-disabled for --json (callers want raw structured output)
+    # and --pane (caller is driving a specific pane explicitly). The
+    # match is non-destructive — falls through on no match or below
+    # threshold.
+    if not args.no_dispatch and not args.json and not args.pane:
+        matched = match_skill(args.goal, skills)
+        if matched:
+            print(
+                f"tmuxllm: dispatching to skill {matched.name!r} (use --no-dispatch to skip)",
+                file=sys.stderr,
+            )
+            return subprocess.run(
+                ["tmuxllm-skill", "run", matched.name],
+                check=False,
+            ).returncode
+
+    # No skill matched (or dispatch was bypassed). The agent we're
+    # about to spawn is the "root agent" — its system prompt is
+    # extended with AGENTS.md and the skill inventory so it can choose
+    # to invoke a skill itself rather than do everything ad-hoc.
+    root_system_prompt = _compose_root_agent_prompt(skills)
 
     owns_session = False
     if args.pane:
@@ -208,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
         socket_path=str(agent_sock),
         goal=args.goal,
         profile_path=profile_path,
+        system_prompt=root_system_prompt,
         tmux_socket=tmux_socket,
         on_decision=on_decision,
         **cfg_kwargs,

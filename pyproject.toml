@@ -37,12 +37,17 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 tmuxllm = [
+    "AGENTS.md",
     "scripts/agent-trigger",
     "profiles/*.yaml",
-    "skills/*/SKILL.md",
-    "skills/*/run.sh",
-    "skills/*/*.yaml",
-    "skills/*/*.py",
+    # Skills tree: top-level + namespaced (system/author-skill, etc.) +
+    # role-lens subdirs. The double-star globs catch any depth so adding
+    # a new namespace or scripts/ subdir doesn't require pyproject churn.
+    "skills/**/SKILL.md",
+    "skills/**/*.sh",
+    "skills/**/*.yaml",
+    "skills/**/*.py",
+    "skills/**/*.md",
 ]
 
 [tool.pytest.ini_options]

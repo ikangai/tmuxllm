@@ -10,26 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .skills import default_skill_dirs as _skill_dirs
 from .skills import discover_skills
-
-
-def _skill_dirs() -> list[Path]:
-    """Discovery roots, lowest-precedence first (later dirs win on name conflict).
-
-    Order: bundled (in-package) → user (`$XDG_DATA_HOME/tmuxllm/skills/`) →
-    project-local (`./.tmuxllm/skills/` relative to cwd). Project-local
-    skills shadow user skills, which shadow bundled.
-
-    `TMUXLLM_SKILLS_DIR` overrides all three (test isolation).
-    """
-    override = os.environ.get("TMUXLLM_SKILLS_DIR")
-    if override:
-        return [Path(override)]
-    bundled = Path(__file__).parent / "skills"
-    xdg_data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
-    user = Path(xdg_data) / "tmuxllm" / "skills"
-    project = Path.cwd() / ".tmuxllm" / "skills"
-    return [bundled, user, project]
 
 
 def _cmd_list() -> int:

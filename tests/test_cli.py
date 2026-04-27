@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -27,6 +28,7 @@ def test_cli_goal_is_positional_and_no_pane_is_ok():
     """Goal is positional; --pane is no longer required (session auto-spawns).
     argparse should accept `tmuxllm "some goal"` without error."""
     from tmuxllm.cli import main as _  # noqa: F401 — import smoke
+
     r = subprocess.run(
         [sys.executable, "-m", "tmuxllm.cli", "--help"],
         capture_output=True,
@@ -97,7 +99,10 @@ def test_cli_json_output_shape_is_pinned(monkeypatch, capsys):
     monkeypatch.setattr(cli_mod, "run_agent", _fake_run_agent)
 
     cfg = AgentConfig(
-        pane="%0", socket_path="/tmp/x.sock", goal="g", profile_path="p.yaml",
+        pane="%0",
+        socket_path="/tmp/x.sock",
+        goal="g",
+        profile_path="p.yaml",
     )
     rc = cli_mod._run_agent_exit_code(cfg, as_json=True)
 
@@ -120,5 +125,255 @@ def test_cli_json_output_shape_is_pinned(monkeypatch, capsys):
     # Tokens sub-shape: also a contract — these four field names are the
     # public surface of UsageStats.to_dict().
     assert set(parsed["tokens"].keys()) == {
-        "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
     }, f"unexpected tokens keys: {set(parsed['tokens'].keys())}"
+
+
+def test_cli_help_documents_no_dispatch_flag():
+    """--no-dispatch must appear in --help so users can discover the opt-out."""
+    r = subprocess.run(
+        [sys.executable, "-m", "tmuxllm.cli", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0
+    assert "--no-dispatch" in r.stdout
+
+
+def _make_skill_dir(tmp_path, name: str, description: str) -> str:
+    """Build a single bundled skill on disk for TMUXLLM_SKILLS_DIR isolation."""
+    d = tmp_path / "skills" / name
+    d.mkdir(parents=True)
+    (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\n\nbody\n")
+    return str(tmp_path / "skills")
+
+
+def test_cli_dispatches_to_matching_skill(tmp_path, monkeypatch, capsys):
+    """When the goal strongly matches a skill, cli.main shells out to
+    `tmuxllm-skill run <name>` and returns its exit code, never touching
+    the agent loop or tmux."""
+    from tmuxllm import cli as cli_mod
+
+    skills_dir = _make_skill_dir(tmp_path, "audit-tests", "Audit recent commits for missing tests")
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", skills_dir)
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+
+        class R:
+            returncode = 99
+
+        return R()
+
+    monkeypatch.setattr(cli_mod.subprocess, "run", fake_run)
+
+    rc = cli_mod.main(["audit recent commits for tests"])
+    assert rc == 99, "dispatch path should propagate skill_cli's exit code"
+    assert calls == [["tmuxllm-skill", "run", "audit-tests"]]
+    err = capsys.readouterr().err
+    assert "dispatching to skill 'audit-tests'" in err
+
+
+def test_cli_no_dispatch_flag_skips_routing(tmp_path, monkeypatch):
+    """--no-dispatch must force fresh-agent execution even on a strong match."""
+    from tmuxllm import cli as cli_mod
+
+    skills_dir = _make_skill_dir(tmp_path, "audit-tests", "Audit recent commits for missing tests")
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", skills_dir)
+
+    # If dispatch were ever entered, this would record the call. After the
+    # dispatch check, cli.main hits _spawn_session — we stop it there with
+    # FileNotFoundError so we don't actually touch tmux. Return code 2 from
+    # that path proves we're past the dispatch block.
+    def fake_spawn(_cwd):
+        raise FileNotFoundError("tmux missing — sentinel")
+
+    monkeypatch.setattr(cli_mod, "_spawn_session", fake_spawn)
+
+    rc = cli_mod.main(["--no-dispatch", "audit recent commits for tests"])
+    assert rc == 2, "should reach fresh-agent path (which hits our sentinel)"
+
+
+def test_cli_json_flag_auto_skips_dispatch(tmp_path, monkeypatch):
+    """--json suggests a structured caller; auto-skip dispatch so the
+    caller's expected output shape isn't replaced by a subprocess's."""
+    from tmuxllm import cli as cli_mod
+
+    skills_dir = _make_skill_dir(tmp_path, "audit-tests", "Audit recent commits for missing tests")
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", skills_dir)
+
+    def fake_spawn(_cwd):
+        raise FileNotFoundError("tmux missing — sentinel")
+
+    monkeypatch.setattr(cli_mod, "_spawn_session", fake_spawn)
+
+    rc = cli_mod.main(["--json", "audit recent commits for tests"])
+    assert rc == 2
+
+
+def test_cli_skill_shim_proxies_to_skill_cli(tmp_path, monkeypatch, capsys):
+    """`tmuxllm skill <verb> ...` must dispatch to tmuxllm-skill's main
+    with verb + args, returning its exit code. Lets users remember one
+    binary for both surfaces."""
+    skills_dir = _make_skill_dir(tmp_path, "audit-tests", "Audit recent commits for missing tests")
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", skills_dir)
+
+    from tmuxllm.cli import main
+
+    rc = main(["skill", "list"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "audit-tests" in out
+
+
+def test_cli_skill_shim_passes_through_help(tmp_path, monkeypatch, capsys):
+    """`tmuxllm skill --help` must surface tmuxllm-skill's help, not
+    tmuxllm's. The shim is transparent."""
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", str(tmp_path))
+
+    from tmuxllm.cli import main
+
+    with pytest.raises(SystemExit) as ei:
+        main(["skill", "--help"])
+    assert ei.value.code == 0
+    out = capsys.readouterr().out
+    # tmuxllm-skill's help mentions its verbs.
+    assert "list" in out
+    assert "run" in out
+
+
+def test_cli_no_match_falls_through_to_agent(tmp_path, monkeypatch):
+    """A goal that doesn't match any skill must fall through to the
+    fresh-agent path, not silently no-op."""
+    from tmuxllm import cli as cli_mod
+
+    skills_dir = _make_skill_dir(tmp_path, "audit-tests", "Audit recent commits for missing tests")
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", skills_dir)
+
+    def fake_spawn(_cwd):
+        raise FileNotFoundError("tmux missing — sentinel")
+
+    monkeypatch.setattr(cli_mod, "_spawn_session", fake_spawn)
+
+    rc = cli_mod.main(["deploy the new pipeline immediately"])
+    assert rc == 2, "no-match goal should reach the agent path"
+
+
+def test_load_agents_md_prefers_project_over_user_over_bundled(tmp_path, monkeypatch):
+    """Precedence: ./AGENTS.md > $XDG_CONFIG_HOME/tmuxllm/AGENTS.md > bundled."""
+    from tmuxllm.cli import _load_agents_md
+
+    # Bundled is the package's src/tmuxllm/AGENTS.md — exists by default.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    bundled = _load_agents_md()
+    assert "tmuxllm root agent" in bundled, "bundled default should be loaded as fallback"
+
+    # User override beats bundled.
+    user_dir = tmp_path / "xdg" / "tmuxllm"
+    user_dir.mkdir(parents=True)
+    (user_dir / "AGENTS.md").write_text("USER OVERRIDE")
+    assert _load_agents_md() == "USER OVERRIDE"
+
+    # Project override beats user.
+    (tmp_path / "AGENTS.md").write_text("PROJECT OVERRIDE")
+    assert _load_agents_md() == "PROJECT OVERRIDE"
+
+
+def test_skill_inventory_renders_one_line_per_skill():
+    from tmuxllm.cli import _skill_inventory
+    from tmuxllm.skills import SkillSpec
+
+    skills = [
+        SkillSpec(name="b-skill", description="Beta description", path=Path("/x"), body=""),
+        SkillSpec(name="a-skill", description="Alpha description", path=Path("/y"), body=""),
+    ]
+    rendered = _skill_inventory(skills)
+    # Sorted by name for determinism — "a-skill" first.
+    assert rendered.index("a-skill") < rendered.index("b-skill")
+    assert "Alpha description" in rendered
+    assert "Beta description" in rendered
+
+
+def test_skill_inventory_empty_for_no_skills():
+    from tmuxllm.cli import _skill_inventory
+
+    assert _skill_inventory([]) == ""
+
+
+def test_compose_root_agent_prompt_includes_default_and_agents_md_and_inventory(
+    tmp_path, monkeypatch
+):
+    """Composed prompt: default system prompt + AGENTS.md + skill inventory."""
+    from tmuxllm.cli import _compose_root_agent_prompt
+    from tmuxllm.skills import SkillSpec
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    (tmp_path / "AGENTS.md").write_text("PROJECT-AGENTS-MARKER")
+
+    skills = [
+        SkillSpec(name="my-skill", description="My desc", path=Path("/x"), body=""),
+    ]
+    prompt = _compose_root_agent_prompt(skills)
+    # Default system prompt content (send_text mention is a stable marker).
+    assert "send_text" in prompt
+    # AGENTS.md content.
+    assert "PROJECT-AGENTS-MARKER" in prompt
+    # Skill inventory.
+    assert "my-skill" in prompt
+    assert "My desc" in prompt
+
+
+def test_cli_passes_composed_system_prompt_to_agent(tmp_path, monkeypatch):
+    """End-to-end: cli.main should compose root_system_prompt with
+    AGENTS.md + skills and hand it to AgentConfig.system_prompt."""
+    from tmuxllm import cli as cli_mod
+    from tmuxllm.agent import AgentConfig, AgentResult
+    from tmuxllm.llm import UsageStats
+
+    skills_dir = _make_skill_dir(tmp_path, "audit-tests", "Audit recent commits for missing tests")
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", skills_dir)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    # Stand up a project-level AGENTS.md so we can assert its content
+    # threaded through to the AgentConfig.
+    (tmp_path / "AGENTS.md").write_text("ROOT-AGENT-MARKER-789")
+
+    captured: dict = {}
+
+    async def _fake_run(cfg: AgentConfig) -> AgentResult:
+        captured["system_prompt"] = cfg.system_prompt
+        return AgentResult(
+            status="success",
+            summary="ok",
+            total_usage=UsageStats(0, 0, 0, 0),
+            decisions=0,
+        )
+
+    # Spawn helper would touch tmux — short-circuit it.
+    def fake_spawn(_cwd):
+        return ("dummy-socket", "%0")
+
+    def fake_kill(*_args, **_kwargs):
+        class R:
+            returncode = 0
+
+        return R()
+
+    monkeypatch.setattr(cli_mod, "run_agent", _fake_run)
+    monkeypatch.setattr(cli_mod, "_spawn_session", fake_spawn)
+    monkeypatch.setattr(cli_mod.subprocess, "run", fake_kill)
+
+    rc = cli_mod.main(["--no-dispatch", "do something unrelated"])
+    assert rc == 0
+
+    sp = captured["system_prompt"]
+    assert "ROOT-AGENT-MARKER-789" in sp, "AGENTS.md content must be in the system prompt"
+    assert "audit-tests" in sp, "skill inventory must be in the system prompt"
+    assert "send_text" in sp, "default system prompt must still be the base"
