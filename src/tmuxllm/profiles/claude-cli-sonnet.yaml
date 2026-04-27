@@ -1,0 +1,10 @@
+model: claude-cli/sonnet
+context_window: 200000
+tool_use_native: false
+prompt_caching: false
+settling_window_ms: 300
+layer2_max_events: 64
+layer2_max_age_s: 60
+snapshot_scrollback_lines: 200
+tool_dialect: anthropic
+max_tokens: 1500
