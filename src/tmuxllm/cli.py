@@ -10,6 +10,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -112,6 +114,64 @@ def _spawn_session(cwd: str) -> tuple[str, str]:
 def _format_decision(d: Decision) -> str:
     args = " ".join(f"{k}={v!r}" for k, v in dict(d.tool_call.args).items())
     return f"{d.tool_call.name}{' ' + args if args else ''}"
+
+
+class _Heartbeat:
+    """Print `…thinking (Ns)` to stderr on a single rewriteable line
+    when no decision has been emitted for `idle_threshold` seconds.
+
+    Background daemon thread; dies with the process. Each `event()`
+    erases the active heartbeat line and resets the idle timer so the
+    next decision's `→` line lands on a clean column.
+
+    Auto-disabled when stderr isn't a TTY (e.g. piped to a file by a
+    script caller) — the carriage-return rewrite trick produces
+    garbage in non-terminal output.
+    """
+
+    def __init__(self, idle_threshold_s: float = 3.0, tick_s: float = 1.0) -> None:
+        self.idle_threshold_s = idle_threshold_s
+        self.tick_s = tick_s
+        self._last_event = time.monotonic()
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._line_active = False
+        self._enabled = sys.stderr.isatty()
+
+    def event(self) -> None:
+        """Reset the idle timer and erase any active heartbeat line."""
+        if not self._enabled:
+            return
+        with self._lock:
+            if self._line_active:
+                sys.stderr.write("\r\033[K")
+                sys.stderr.flush()
+                self._line_active = False
+            self._last_event = time.monotonic()
+
+    def stop(self) -> None:
+        """Signal the loop to exit and clean up any active line."""
+        self._stop.set()
+        if self._enabled:
+            with self._lock:
+                if self._line_active:
+                    sys.stderr.write("\r\033[K")
+                    sys.stderr.flush()
+                    self._line_active = False
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.tick_s):
+            with self._lock:
+                elapsed = time.monotonic() - self._last_event
+                if elapsed >= self.idle_threshold_s:
+                    sys.stderr.write(f"\r\033[K…thinking ({int(elapsed)}s)")
+                    sys.stderr.flush()
+                    self._line_active = True
+
+    def start(self) -> None:
+        if not self._enabled:
+            return
+        threading.Thread(target=self._loop, daemon=True).start()
 
 
 def _leaf_exceptions(eg: BaseExceptionGroup) -> list[BaseException]:
@@ -313,7 +373,11 @@ def main(argv: list[str] | None = None) -> int:
     sock_dir.mkdir(parents=True, exist_ok=True)
     agent_sock = sock_dir / f"{uuid.uuid4().hex[:8]}.sock"
 
+    heartbeat = _Heartbeat()
+    heartbeat.start()
+
     def on_decision(d: Decision) -> None:
+        heartbeat.event()
         print(f"→ {_format_decision(d)}", file=sys.stderr, flush=True)
 
     try:
@@ -350,6 +414,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run_agent_exit_code(cfg, as_json=args.json)
     finally:
+        heartbeat.stop()
         if owns_session and not args.keep:
             subprocess.run(
                 ["tmux", "-L", tmux_socket, "kill-server"],

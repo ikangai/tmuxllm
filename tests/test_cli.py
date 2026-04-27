@@ -330,6 +330,38 @@ def test_compose_root_agent_prompt_includes_default_and_agents_md_and_inventory(
     assert "My desc" in prompt
 
 
+def test_heartbeat_disabled_when_stderr_not_tty(monkeypatch):
+    """The heartbeat uses CR-rewrite tricks that produce garbage in
+    non-TTY output (logs, pipes). Must auto-disable in those modes."""
+    from tmuxllm.cli import _Heartbeat
+
+    # Pytest captures stderr → not a TTY → heartbeat should self-disable.
+    hb = _Heartbeat()
+    assert hb._enabled is False
+    # event/stop on a disabled heartbeat must be no-ops, not crashes.
+    hb.event()
+    hb.stop()
+
+
+def test_heartbeat_event_clears_active_line(monkeypatch, capsys):
+    """When the heartbeat has printed a thinking-line, event() must
+    erase it (CR + ESC[K) before the next decision lands so the
+    `→ <decision>` line isn't appended after the heartbeat text."""
+    from tmuxllm.cli import _Heartbeat
+
+    # Pretend stderr is a TTY by force-enabling.
+    hb = _Heartbeat()
+    hb._enabled = True
+    # Simulate the loop having printed a heartbeat already.
+    hb._line_active = True
+
+    hb.event()
+    err = capsys.readouterr().err
+    # CR + ESC[K is the line-clear sequence.
+    assert "\r\x1b[K" in err
+    assert hb._line_active is False
+
+
 def test_cli_passes_composed_system_prompt_to_agent(tmp_path, monkeypatch):
     """End-to-end: cli.main should compose root_system_prompt with
     AGENTS.md + skills and hand it to AgentConfig.system_prompt."""
