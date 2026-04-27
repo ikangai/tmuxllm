@@ -1,0 +1,322 @@
+"""Tests for tmuxllm.persistent_cli — spawn / list / send / wait / kill.
+
+Most tests fake tmux + the supervisor subprocess so they're fast and
+don't depend on tmux being present. The end-to-end test
+(`test_persistent_e2e_full_lifecycle`) is real: it spawns a real
+supervisor + real tmux pane and exercises spawn → send → wait → kill.
+That one is gated on tmux being on PATH.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from tmuxllm import persistent as p
+from tmuxllm import persistent_cli as pc
+
+
+@pytest.fixture
+def runtime_dir(tmp_path, monkeypatch):
+    rd = tmp_path / "runtime"
+    rd.mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(rd))
+    return rd
+
+
+# ---- send / wait / list / kill (no tmux required) ----
+
+
+def test_send_rejects_invalid_name(runtime_dir, capsys):
+    rc = pc.cmd_send("../escape", "g")
+    assert rc == 2
+    assert "invalid agent name" in capsys.readouterr().err
+
+
+def test_send_fails_when_agent_not_running(runtime_dir, capsys):
+    rc = pc.cmd_send("nonexistent", "g")
+    assert rc == 1
+    assert "not running" in capsys.readouterr().err
+
+
+def test_send_writes_envelope_and_signals_fifo(runtime_dir, capsys):
+    """A live agent (we fake aliveness with our own pid) accepts a
+    task. The envelope must land in inbox and the FIFO must be readable."""
+    name = "alpha"
+    p.agent_dir(name).mkdir(parents=True)
+    p.inbox_dir(name).mkdir()
+    os.mkfifo(str(p.inbox_fifo(name)))
+    p.pid_file(name).write_text(str(os.getpid()))
+
+    # Open FIFO for reading in non-blocking mode so signal_inbox
+    # doesn't block the test (no other reader).
+    fd = os.open(str(p.inbox_fifo(name)), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        rc = pc.cmd_send(name, "do something")
+        assert rc == 0
+        # Stdout has the new task id.
+        out = capsys.readouterr().out.strip()
+        assert out, "task id should be printed"
+        # Inbox has exactly one envelope with our goal.
+        envelopes = list(p.inbox_dir(name).iterdir())
+        assert len(envelopes) == 1
+        env = p.TaskEnvelope.from_json(envelopes[0].read_text())
+        assert env.goal == "do something"
+        assert env.id == out
+        # FIFO got the wake-up byte.
+        for _ in range(10):
+            try:
+                assert os.read(fd, 1) == b"1"
+                return
+            except BlockingIOError:
+                time.sleep(0.01)
+        pytest.fail("FIFO had no data after cmd_send")
+    finally:
+        os.close(fd)
+
+
+def test_wait_returns_envelope_when_outbox_arrives(runtime_dir):
+    name = "alpha"
+    p.outbox_dir(name).mkdir(parents=True)
+    result = p.ResultEnvelope(
+        id="t-1",
+        status="success",
+        summary="ok",
+        decisions=2,
+        tokens={
+            "input_tokens": 5,
+            "output_tokens": 1,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+        },
+        started_at=1.0,
+        completed_at=2.0,
+    )
+    p.write_result(name, result)
+
+    rc = pc.cmd_wait(name, "t-1", timeout=1.0)
+    assert rc == 0
+
+
+def test_wait_times_out_when_no_result(runtime_dir, capsys):
+    p.outbox_dir("alpha").mkdir(parents=True)
+    rc = pc.cmd_wait("alpha", "t-missing", timeout=0.2)
+    assert rc == 1
+    assert "timeout" in capsys.readouterr().err
+
+
+def test_list_empty(runtime_dir, capsys):
+    rc = pc.cmd_list()
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert "no agents" in err
+
+
+def test_list_one_dead_one_alive(runtime_dir, capsys):
+    p.agent_dir("dead").mkdir(parents=True)
+    p.pid_file("dead").write_text("99999999")  # PID that won't exist
+    p.agent_dir("live").mkdir(parents=True)
+    p.pid_file("live").write_text(str(os.getpid()))
+
+    rc = pc.cmd_list()
+    assert rc == 0
+    lines = capsys.readouterr().out.splitlines()
+    # Skip the header; the two agent rows must appear in alphabetical
+    # order. Match by line-startswith to avoid false matches against
+    # the "alive" column header.
+    rows = [ln for ln in lines if ln.startswith("dead") or ln.startswith("live")]
+    assert [r.split()[0] for r in rows] == ["dead", "live"]
+    # Aliveness column reflects reality.
+    dead_row = next(r for r in rows if r.startswith("dead"))
+    live_row = next(r for r in rows if r.startswith("live"))
+    assert "no" in dead_row.split()
+    assert "yes" in live_row.split()
+
+
+def test_kill_removes_dir_for_dead_agent(runtime_dir, capsys):
+    """Killing an agent whose pid is stale should still clean up the
+    runtime dir — that's how users garbage-collect crashed agents."""
+    p.agent_dir("zombie").mkdir(parents=True)
+    p.pid_file("zombie").write_text("99999999")
+    rc = pc.cmd_kill("zombie")
+    assert rc == 0
+    assert not p.agent_dir("zombie").exists()
+
+
+def test_kill_invalid_name_returns_2(capsys):
+    rc = pc.cmd_kill("../escape")
+    assert rc == 2
+
+
+def test_kill_no_such_agent(runtime_dir, capsys):
+    rc = pc.cmd_kill("ghost")
+    assert rc == 1
+    assert "no such agent" in capsys.readouterr().err
+
+
+# ---- spawn (no tmux: monkeypatched _spawn_tmux_session) ----
+
+
+def test_spawn_rejects_invalid_name(runtime_dir, capsys):
+    rc = pc.cmd_spawn("not valid", profile=None)
+    assert rc == 2
+
+
+def test_spawn_refuses_when_already_running(runtime_dir, capsys):
+    p.agent_dir("dup").mkdir(parents=True)
+    p.pid_file("dup").write_text(str(os.getpid()))
+    rc = pc.cmd_spawn("dup", profile=None)
+    assert rc == 1
+    assert "already running" in capsys.readouterr().err
+
+
+def test_spawn_creates_dir_layout_and_starts_supervisor(
+    runtime_dir,
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    """Spawn against a fake tmux + a fake supervisor process — verifies
+    the whole on-disk layout (FIFO, sockets, profile file, etc.) plus
+    the call to spawn the supervisor."""
+    monkeypatch.setattr(
+        pc,
+        "_spawn_tmux_session",
+        lambda _cwd: ("test-socket", "%99"),
+    )
+
+    # Fake Popen: returns a process-like object whose poll() initially
+    # returns None (running). The fixture writes a pid file on Popen
+    # init so is_supervisor_alive becomes true immediately.
+    started_args: list = []
+
+    class FakeProc:
+        def __init__(self, args, **kwargs):
+            started_args.append(args)
+            self.pid = os.getpid()  # pretend we're alive
+            self.returncode: int | None = None
+            # Write the pid file as the real supervisor would on startup.
+            name = args[-1]
+            p.pid_file(name).write_text(str(os.getpid()))
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(pc.subprocess, "Popen", FakeProc)
+
+    rc = pc.cmd_spawn("alpha", profile="openrouter-sonnet")
+    assert rc == 0, capsys.readouterr().err
+
+    base = p.agent_dir("alpha")
+    assert base.is_dir()
+    assert p.inbox_dir("alpha").is_dir()
+    assert p.outbox_dir("alpha").is_dir()
+    assert p.inbox_fifo("alpha").is_fifo()
+    assert p.socket_file("alpha").read_text() == "test-socket"
+    assert p.pane_file("alpha").read_text() == "%99"
+    assert p.profile_file("alpha").read_text() == "openrouter-sonnet"
+
+    # Supervisor was launched with the right argv.
+    assert started_args, "Popen should have been called"
+    assert started_args[0] == [
+        sys.executable,
+        "-m",
+        "tmuxllm.persistent_supervisor",
+        "alpha",
+    ]
+
+
+# ---- main() dispatch + CLI shim integration ----
+
+
+def test_main_dispatches_each_verb(runtime_dir, capsys):
+    # `list` is the only verb safe to call without setup.
+    assert pc.main(["list"]) == 0
+    # No args at all → usage error.
+    assert pc.main([]) == 2
+    # Unknown verb.
+    assert pc.main(["unknown"]) == 2
+
+
+def test_cli_shim_routes_persistent_verbs(runtime_dir, monkeypatch, capsys):
+    """`tmuxllm list` (without the `skill` prefix) must hit the
+    persistent verbs, not be treated as a goal positional."""
+    from tmuxllm.cli import main
+
+    rc = main(["list"])
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert "no agents" in err
+
+
+# ---- end-to-end against real tmux + real supervisor ----
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_persistent_e2e_full_lifecycle(runtime_dir, monkeypatch):
+    """Exercise spawn → send → wait → kill against a real supervisor.
+
+    Real supervisor + real tmux pane, but we substitute the task
+    runner via a sitecustomize-style trick — the supervisor module
+    reads its runner from the module-level _default_runner reference,
+    so we monkeypatch that reference in the CHILD process via an
+    env-var driven import shim.
+
+    ... too clever. Skip the runner shim and just install a fake
+    tmuxllm binary on PATH so the real supervisor's _default_runner
+    invokes our fake. Simpler, exercises more code, more realistic."""
+    name = "e2e-agent"
+
+    # Put a fake `tmuxllm` binary that returns a canned JSON envelope
+    # somewhere on PATH ahead of the real one.
+    fake_bin = runtime_dir / "fake-bin"
+    fake_bin.mkdir()
+    (fake_bin / "tmuxllm").write_text(
+        "#!/bin/sh\n"
+        'echo \'{"status":"success","summary":"fake","decisions":1,'
+        '"tokens":{"input_tokens":1,"output_tokens":1,'
+        '"cache_read_tokens":0,"cache_creation_tokens":0}}\'\n',
+    )
+    (fake_bin / "tmuxllm").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
+
+    try:
+        # Spawn — uses the real _spawn_tmux_session and real Popen.
+        rc = pc.cmd_spawn(name, profile=None)
+        assert rc == 0, "spawn should succeed against real tmux"
+        assert p.is_supervisor_alive(name)
+
+        # Send a task.
+        rc = pc.cmd_send(name, "do the e2e thing")
+        assert rc == 0
+
+        # Read the inbox to find the assigned task id (cmd_send
+        # printed it; capsys is awkward across these subprocess
+        # boundaries, so just read it back from disk).
+        deadline = time.time() + 5
+        outbox_files: list[Path] = []
+        while time.time() < deadline:
+            outbox_files = list(p.outbox_dir(name).iterdir())
+            if outbox_files:
+                break
+            time.sleep(0.1)
+        assert outbox_files, "supervisor should have produced an outbox file"
+        result = p.ResultEnvelope.from_json(outbox_files[0].read_text())
+        assert result.status == "success"
+        assert result.summary == "fake"
+
+        # Inbox should be drained.
+        assert list(p.inbox_dir(name).iterdir()) == []
+
+    finally:
+        # Always try to kill, even on failure, so we don't leak
+        # supervisor processes between test runs.
+        pc.cmd_kill(name)
+
+    # After kill, the agent dir is gone and the supervisor is dead.
+    assert not p.agent_dir(name).exists()

@@ -1,0 +1,318 @@
+"""CLI verbs for persistent agents: spawn / list / send / wait / kill.
+
+Wired into `tmuxllm.cli` via a pre-argparse intercept (same pattern
+as the `tmuxllm skill` shim). Each verb is a small function returning
+an int exit code; tests can call them directly.
+
+The verbs interact with the on-disk conventions defined in
+`tmuxllm.persistent` and the supervisor in `tmuxllm.persistent_supervisor`.
+"""
+
+# ruff: noqa: T201, S603, S607
+from __future__ import annotations
+
+import argparse
+import contextlib
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from . import persistent as p
+
+
+def _die(msg: str, code: int = 1) -> int:
+    print(f"tmuxllm: {msg}", file=sys.stderr)
+    return code
+
+
+def _spawn_tmux_session(cwd: str) -> tuple[str, str]:
+    """Same primitive cli._spawn_session uses, duplicated here to avoid
+    a circular import. Returns (socket_name, pane_id)."""
+    socket = f"tmuxllm-agent-{uuid.uuid4().hex[:8]}"
+    subprocess.run(
+        [
+            "tmux",
+            "-L",
+            socket,
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "agent",
+            "-c",
+            cwd,
+            "-x",
+            "120",
+            "-y",
+            "30",
+        ],
+        check=True,
+    )
+    pane = (
+        subprocess.check_output(
+            ["tmux", "-L", socket, "display-message", "-p", "-t", "agent", "#{pane_id}"],
+        )
+        .decode()
+        .strip()
+    )
+    return socket, pane
+
+
+def cmd_spawn(name: str, profile: str | None) -> int:
+    """Start a persistent agent.
+
+    1. Validate name, refuse if an alive agent already owns it.
+    2. (Re)create the agent dir + inbox/outbox + FIFO.
+    3. Spawn a dedicated tmux session+pane (isolated socket).
+    4. Fork the supervisor as a detached child process.
+    5. Wait briefly for the supervisor to register its pid; report.
+    """
+    if not p.is_valid_agent_name(name):
+        return _die(
+            f"invalid agent name {name!r} — must match [a-zA-Z0-9][a-zA-Z0-9_-]{{0,62}}",
+            code=2,
+        )
+    if p.is_supervisor_alive(name):
+        return _die(f"agent {name!r} is already running")
+
+    base = p.agent_dir(name)
+    # Clean stale state from a previous supervisor that crashed.
+    if base.exists():
+        shutil.rmtree(base)
+    base.mkdir(parents=True)
+    p.inbox_dir(name).mkdir()
+    p.outbox_dir(name).mkdir()
+    os.mkfifo(str(p.inbox_fifo(name)))
+
+    try:
+        socket, pane = _spawn_tmux_session(str(Path.cwd()))
+    except (FileNotFoundError, subprocess.CalledProcessError) as e:
+        shutil.rmtree(base, ignore_errors=True)
+        return _die(f"failed to spawn tmux session: {e}", code=2)
+
+    p.socket_file(name).write_text(socket)
+    p.pane_file(name).write_text(pane)
+    if profile:
+        p.profile_file(name).write_text(profile)
+
+    # Spawn the supervisor as a detached child. start_new_session=True
+    # gives it its own session so a SIGHUP to the spawn shell doesn't
+    # kill it. Output goes to a per-agent log file for postmortem.
+    log_path = base / "supervisor.log"
+    log_fp = log_path.open("ab")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "tmuxllm.persistent_supervisor", name],
+        stdin=subprocess.DEVNULL,
+        stdout=log_fp,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+    # Wait for the supervisor to come up. The is_supervisor_alive
+    # check looks for pid file + live process — the supervisor writes
+    # its pid file early on startup, so this should land within
+    # milliseconds. Bail with a clear message if it dies first.
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            shutil.rmtree(base, ignore_errors=True)
+            return _die(
+                f"supervisor exited prematurely (rc={proc.returncode}); see {log_path} for details",
+            )
+        if p.is_supervisor_alive(name):
+            print(
+                f"spawned: name={name} pid={proc.pid} "
+                f"pane={pane} socket={socket}" + (f" profile={profile}" if profile else ""),
+            )
+            print(
+                f"  send: tmuxllm send {name} '<goal>'\n  attach: tmux -L {socket} attach -t agent",
+                file=sys.stderr,
+            )
+            return 0
+        time.sleep(0.05)
+    return _die("supervisor did not register within 5s")
+
+
+def cmd_list() -> int:
+    """Print one row per agent under the runtime dir, dead or alive."""
+    agents = p.list_agents()
+    if not agents:
+        print("(no agents)", file=sys.stderr)
+        return 0
+    name_w = max(len(a.name) for a in agents)
+    print(
+        f"{'name':<{name_w}}  {'pid':>7}  {'alive':>5}  {'inbox':>5}  {'outbox':>6}  profile",
+    )
+    for a in agents:
+        pid_s = str(a.pid) if a.pid is not None else "-"
+        print(
+            f"{a.name:<{name_w}}  {pid_s:>7}  "
+            f"{'yes' if a.alive else 'no':>5}  "
+            f"{a.inbox_count:>5}  {a.outbox_count:>6}  "
+            f"{a.profile or '-'}",
+        )
+    return 0
+
+
+def cmd_send(name: str, goal: str, *, meta: dict | None = None) -> int:
+    """Drop a task envelope in `name`'s inbox; signal the FIFO. Prints
+    the new task id so the caller can pass it to `tmuxllm wait`."""
+    if not p.is_valid_agent_name(name):
+        return _die(f"invalid agent name {name!r}", code=2)
+    if not p.is_supervisor_alive(name):
+        return _die(f"agent {name!r} is not running")
+    task = p.TaskEnvelope(
+        id=p.make_task_id(),
+        goal=goal,
+        created_at=time.time(),
+        meta=meta or {},
+    )
+    p.write_task(name, task)
+    try:
+        p.signal_inbox(name)
+    except (FileNotFoundError, BrokenPipeError, OSError) as e:
+        return _die(f"failed to signal inbox: {e}")
+    print(task.id)
+    return 0
+
+
+def cmd_wait(name: str, task_id: str, *, timeout: float = 300.0) -> int:
+    """Block until `outbox/<task_id>.json` exists; print the envelope.
+
+    Polling-based — portable across Linux/macOS, no inotify dependency.
+    Default timeout 5 minutes; callers driving long-running tasks
+    should pass a larger value or repeatedly poll."""
+    if not p.is_valid_agent_name(name):
+        return _die(f"invalid agent name {name!r}", code=2)
+    out = p.outbox_dir(name) / f"{task_id}.json"
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if out.is_file():
+            sys.stdout.write(out.read_text())
+            sys.stdout.flush()
+            return 0
+        time.sleep(0.1)
+    return _die(f"timeout after {timeout:g}s waiting for {name}/{task_id}")
+
+
+def cmd_kill(name: str) -> int:
+    """Stop an agent: SIGTERM the supervisor, wake it via FIFO so its
+    blocking read returns and it can notice shutdown was requested,
+    then clean up the tmux session and agent dir.
+
+    SIGKILL fallback after 5 s in case the supervisor wedged."""
+    if not p.is_valid_agent_name(name):
+        return _die(f"invalid agent name {name!r}", code=2)
+    base = p.agent_dir(name)
+    if not base.is_dir():
+        return _die(f"no such agent: {name}")
+
+    pid: int | None = None
+    if p.is_supervisor_alive(name):
+        try:
+            pid = int(p.pid_file(name).read_text().strip())
+        except (FileNotFoundError, ValueError, OSError):
+            pid = None
+
+    if pid is not None:
+        # Two-step termination: signal sets the shutdown flag, FIFO
+        # write wakes the blocking read so the loop notices it.
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pid = None  # raced with natural shutdown; treat as already dead
+        if pid is not None:
+            try:
+                p.signal_inbox(name)
+            except (FileNotFoundError, BrokenPipeError, OSError):
+                pass
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if not p.is_supervisor_alive(name):
+                    break
+                time.sleep(0.1)
+            else:
+                # Wedged — escalate.
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+
+    # Clean up the tmux session if it's still around.
+    socket = p.socket_file(name)
+    if socket.is_file():
+        sock_name = socket.read_text().strip()
+        if sock_name:
+            subprocess.run(
+                ["tmux", "-L", sock_name, "kill-server"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    shutil.rmtree(base, ignore_errors=True)
+    print(f"killed: {name}")
+    return 0
+
+
+# ---- argv entry point used by the cli.py shim ----
+
+
+def main(argv: list[str]) -> int:
+    """Dispatch one of {spawn, list, send, wait, kill}.
+
+    `argv` is the post-verb arguments (so for `tmuxllm spawn foo`,
+    main is called with ['spawn', 'foo']). The first element is the
+    verb; the rest are its args.
+    """
+    if not argv:
+        print(
+            "usage: tmuxllm <verb> [args]\n  verbs: spawn list send wait kill",
+            file=sys.stderr,
+        )
+        return 2
+    verb, rest = argv[0], argv[1:]
+
+    if verb == "spawn":
+        ap = argparse.ArgumentParser(prog="tmuxllm spawn")
+        ap.add_argument("name")
+        ap.add_argument("--profile", default=None)
+        a = ap.parse_args(rest)
+        return cmd_spawn(a.name, a.profile)
+
+    if verb == "list":
+        return cmd_list()
+
+    if verb == "send":
+        ap = argparse.ArgumentParser(prog="tmuxllm send")
+        ap.add_argument("name")
+        ap.add_argument("goal")
+        a = ap.parse_args(rest)
+        return cmd_send(a.name, a.goal)
+
+    if verb == "wait":
+        ap = argparse.ArgumentParser(prog="tmuxllm wait")
+        ap.add_argument("name")
+        ap.add_argument("task_id")
+        ap.add_argument("--timeout", type=float, default=300.0)
+        a = ap.parse_args(rest)
+        return cmd_wait(a.name, a.task_id, timeout=a.timeout)
+
+    if verb == "kill":
+        ap = argparse.ArgumentParser(prog="tmuxllm kill")
+        ap.add_argument("name")
+        a = ap.parse_args(rest)
+        return cmd_kill(a.name)
+
+    return _die(f"unknown verb: {verb}", code=2)
+
+
+# Verbs handled by this module — exposed so cli.py knows whether to
+# proxy a given argv. Keeping the list here (not in cli.py) means new
+# verbs only need to be added in one place.
+VERBS = frozenset({"spawn", "list", "send", "wait", "kill"})

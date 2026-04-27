@@ -173,16 +173,22 @@ def _run_agent_exit_code(cfg: AgentConfig, *, as_json: bool = False) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Parse argv, spawn or attach to a tmux pane, and run the agent loop."""
-    # Pre-argparse intercept: `tmuxllm skill <verb> ...` proxies to
-    # tmuxllm-skill so the user only needs to remember one binary. This
-    # is the dual-surface CLI's "precise" leaf: `tmuxllm '<intent>'`
-    # routes via dispatch (humans), `tmuxllm skill <name>` runs by name
-    # (programs / power users).
+    # Pre-argparse intercept for sub-verbs:
+    #   `tmuxllm skill <verb> ...` → tmuxllm-skill
+    #   `tmuxllm {spawn,list,send,wait,kill} ...` → persistent agent verbs
+    # so the user only has one binary to remember. argparse's
+    # positional `goal` would otherwise consume the verb as a goal.
     effective_argv = sys.argv[1:] if argv is None else argv
     if effective_argv and effective_argv[0] == "skill":
         from .skill_cli import main as skill_main
 
         return skill_main(effective_argv[1:])
+    if effective_argv:
+        from .persistent_cli import VERBS as _PERSISTENT_VERBS
+        from .persistent_cli import main as persistent_main
+
+        if effective_argv[0] in _PERSISTENT_VERBS:
+            return persistent_main(effective_argv)
 
     p = argparse.ArgumentParser(
         prog="tmuxllm",

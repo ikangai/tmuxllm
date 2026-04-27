@@ -1647,6 +1647,9 @@ The LLM is invoked exactly once, for the narrative — not for each MCP call.
 
 ## Phase 4: Multi-Agent Persistence
 
+> **Status (2026-04-27): landed.** Below is the original sketch; the
+> sections that follow document deviations from it.
+
 **Goal:** Persistent agents addressable by name, with inbox/outbox per agent.
 
 **Why next:** Codebase-trio is ephemeral — three processes spawned per run. Persistent agents (running calendar agent, email agent) save startup cost for repeated tasks.
@@ -1672,6 +1675,53 @@ The LLM is invoked exactly once, for the narrative — not for each MCP call.
 **Estimate:** 8 tasks, ~5 days.
 
 **Plan in detail when:** Phase 1 lands. (Multi-agent and skills are independent threads; Phase 4 doesn't depend on Phase 2/3.)
+
+### As-built (2026-04-27)
+
+The original sketch held up almost verbatim — directory layout, FIFO signalling, inbox/outbox conventions, the five verbs are all what landed. One deliberate divergence from the framing:
+
+**Persistence lives in the *pane*, not the LLM conversation.** The original "agent's startup goal includes `while read job < $INBOX_FIFO; do ...; done`" framing implied the LLM itself was the loop. As-built, the LLM is one fresh `tmuxllm --pane <pane> --json --no-dispatch <goal>` invocation per task, terminating with `done()` after each. The forever-loop lives in a Python supervisor (`tmuxllm.persistent_supervisor`), not in the LLM. Reasons:
+
+1. tmuxllm's agent loop has `done()` semantics; an LLM that loops forever has no clean termination signal and must "remember" not to call `done()`. That's brittle.
+2. The shell pane is what we actually want to persist — env vars, cwd, history, ssh agents, background jobs. Keeping that across tasks needs a stable pane id, not a stable LLM conversation.
+3. Per-task LLM invocations get the cleanest input — fresh system prompt, fresh observation, no lingering context from prior tasks. (The opposite tradeoff from `codebase-trio-mono` — but for service workloads, isolation is the right call.)
+
+**Modules:**
+
+- `tmuxllm.persistent` — data layer. Path conventions (`agents_root() = $XDG_RUNTIME_DIR/tmuxllm/agents/<name>/`), `TaskEnvelope` / `ResultEnvelope` dataclasses with atomic write helpers, name validation, FIFO signalling, `is_supervisor_alive()` and `list_agents()`.
+- `tmuxllm.persistent_supervisor` — the loop. Opens `inbox.fifo` O_RDWR (own-keep-alive idiom — never sees EOF), drains inbox at startup, then blocks on FIFO byte → `_process_pending` → write outbox → unlink inbox file → loop. SIGTERM/SIGINT set a shutdown flag; `tmuxllm kill` uses both the signal AND a FIFO wakeup byte to interrupt the blocking read. Default task runner shells out to `tmuxllm`; tests inject fakes.
+- `tmuxllm.persistent_cli` — the five verbs (`cmd_spawn`, `cmd_list`, `cmd_send`, `cmd_wait`, `cmd_kill`). `cmd_spawn` forks the supervisor as a detached child via `subprocess.Popen(..., start_new_session=True)` so it survives the calling shell's SIGHUP.
+
+**CLI integration.** Pre-argparse intercept in `cli.main`: if `argv[0] in {spawn, list, send, wait, kill}`, route to `persistent_cli.main`. Same pattern as the `tmuxllm skill` shim. Argparse's positional `goal` would otherwise consume the verb.
+
+**On-disk layout:**
+
+```
+$XDG_RUNTIME_DIR/tmuxllm/agents/<name>/
+  inbox/<id>.json     task envelopes
+  outbox/<id>.json    result envelopes
+  inbox.fifo          wake-up signal
+  pid                 supervisor PID
+  socket              tmux socket name
+  pane                tmux pane id
+  profile             TMUXLLM_PROFILE for spawned tasks (optional)
+  supervisor.log      supervisor stdout/stderr
+```
+
+XDG_RUNTIME_DIR is the Linux convention for ephemeral per-user state; the fallback when unset (macOS default) is `/tmp/tmuxllm-<uid>/agents/`. Both honour the same per-user privacy bound.
+
+**Atomic writes.** `write_task` and `write_result` use the temp-file-then-rename pattern so a watcher scanning `inbox/*.json` or `outbox/*.json` never sees a half-written file. Critical for `tmuxllm wait` correctness — a polling reader that races a partial write would parse JSON garbage.
+
+**Error envelope.** A runner that raises is caught at the supervisor level and turned into `status="error"`. The task's inbox file is removed (the failure is durable in the outbox); the supervisor continues. A malformed inbox file (un-parseable JSON) is left in place for human inspection rather than silently deleted — surface > silent loss.
+
+**Tests:** 41 new tests (18 data-layer, 7 supervisor, 16 CLI verbs incl. one real-tmux end-to-end that spawns a supervisor + tmux pane, drives the lifecycle through send → wait → kill, asserts cleanup). Total suite is 492 / 4 deselected. The end-to-end test stubs the LLM call by putting a fake `tmuxllm` binary on PATH that emits a canned JSON envelope — exercises the supervisor + tmux pane + signal handling for real, without the LLM dependency.
+
+**Open follow-ups deliberately not in v0:**
+
+- Concurrent producers: `tmuxllm send` is single-shot per call, but two callers writing simultaneously is fine (atomic rename guarantees ordering). Concurrent supervisors aren't allowed (spawn refuses if one is alive).
+- Result GC: outbox accumulates forever. A `tmuxllm gc <name> [--older-than]` verb is straightforward but deferred until a real workload accumulates enough to matter.
+- inotify wait: polling at 100ms is good enough for human-perceptible workloads. inotify (Linux) / kqueue (macOS) would shave latency but adds OS-specific code paths.
+- Authentication: `signal_inbox` writes to a FIFO under the user's own runtime dir; per-user privacy boundary is the OS's job. No cross-user agents.
 
 ---
 
