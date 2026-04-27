@@ -45,6 +45,22 @@ class PatternHit:
     priority: bool = False
 
 
+# Patterns that emit HIGH-tier wake-up events. Reserved for *interactive*
+# pane states — situations where no shell command is finishing on its own
+# to signal settling completion, so the agent has to be woken up actively
+# or it would wait indefinitely for a quiet pane.
+#
+# Deliberately NOT included: informational patterns like `error:` /
+# `fatal:` / `permission denied`. Those are state, not event — the bytes
+# appear in the pane and stay there. Normal settling lands on the
+# returned shell prompt within the settling window; the next observation
+# payload carries the error text verbatim; the LLM reads it and decides.
+# We don't need a wake-up signal for "an error happened and the command
+# already returned" — it's the LLM's job to interpret pane content. The
+# previous design re-emitted these patterns at 10 Hz on sticky pane
+# content, starving wait_for_settling and hanging the agent loop. Better
+# to leave informational text to observation flow and reserve events for
+# things that genuinely require a wake-up.
 DEFAULT_PATTERNS: tuple[Pattern, ...] = (
     Pattern(
         "password",
@@ -54,9 +70,6 @@ DEFAULT_PATTERNS: tuple[Pattern, ...] = (
     Pattern("yn_prompt", re.compile(r"\[y/N\]|\[Y/n\]|\(y/n\)", re.IGNORECASE)),
     Pattern("gdb", re.compile(r"^\(gdb\)\s*$", re.MULTILINE)),
     Pattern("python_repl", re.compile(r"^>>>\s*$", re.MULTILINE)),
-    Pattern("error", re.compile(r"\berror:\s", re.IGNORECASE)),
-    Pattern("fatal", re.compile(r"\bfatal:\s", re.IGNORECASE)),
-    Pattern("perm_denied", re.compile(r"[Pp]ermission denied")),
 )
 
 

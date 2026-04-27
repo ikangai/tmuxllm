@@ -78,9 +78,9 @@ def test_matcher_no_false_match():
 
 
 def test_matcher_dedups_within_scan():
-    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+    from tmuxllm.classifier import PatternMatcher
 
-    m = PatternMatcher(DEFAULT_PATTERNS)
+    m = PatternMatcher(_local_test_pattern())
     hits = m.scan("error: x\nerror: y\nerror: z")
     error_hits = [h for h in hits if h.name == "error"]
     # Report count, not N separate events.
@@ -89,19 +89,40 @@ def test_matcher_dedups_within_scan():
 
 
 def test_matcher_multiple_distinct_patterns():
-    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+    """Two different patterns hit independently. Uses ad-hoc patterns
+    rather than DEFAULT_PATTERNS so the test isn't coupled to which
+    informational patterns are or aren't shipped."""
+    import re as _re
 
-    m = PatternMatcher(DEFAULT_PATTERNS)
-    hits = m.scan("error: boom\nfatal: kaboom\n")
+    from tmuxllm.classifier import Pattern, PatternMatcher
+
+    patterns = (
+        Pattern("alpha", _re.compile(r"\balpha:\s")),
+        Pattern("beta", _re.compile(r"\bbeta:\s")),
+    )
+    m = PatternMatcher(patterns)
+    hits = m.scan("alpha: one\nbeta: two\n")
     names = {h.name for h in hits}
-    assert names == {"error", "fatal"}
+    assert names == {"alpha", "beta"}
+
+
+def _local_test_pattern() -> tuple:
+    """A test-only pattern matching `error:` for exercising matcher logic
+    that doesn't depend on what's in the production DEFAULT_PATTERNS.
+    Informational `error:` was deliberately removed from defaults — see
+    classifier.py docstring for the architectural reason."""
+    import re as _re
+
+    from tmuxllm.classifier import Pattern
+
+    return (Pattern("error", _re.compile(r"\berror:\s", _re.IGNORECASE)),)
 
 
 def test_matcher_sample_returns_line_containing_match():
     """The sample must be the line where the match occurred, not the line before it."""
-    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+    from tmuxllm.classifier import PatternMatcher
 
-    m = PatternMatcher(DEFAULT_PATTERNS)
+    m = PatternMatcher(_local_test_pattern())
     text = "first line\nsecond line\nline with error: boom here\nlast line"
     hits = m.scan(text)
     error_hits = [h for h in hits if h.name == "error"]
@@ -110,9 +131,9 @@ def test_matcher_sample_returns_line_containing_match():
 
 
 def test_matcher_sample_on_final_line_without_trailing_newline():
-    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+    from tmuxllm.classifier import PatternMatcher
 
-    m = PatternMatcher(DEFAULT_PATTERNS)
+    m = PatternMatcher(_local_test_pattern())
     text = "first\nsecond\nerror: final"
     hits = m.scan(text)
     error_hits = [h for h in hits if h.name == "error"]
@@ -121,9 +142,9 @@ def test_matcher_sample_on_final_line_without_trailing_newline():
 
 def test_matcher_sample_uses_first_match_line_when_multiple():
     """Dedup reports one hit per pattern; the sample should be from the FIRST match."""
-    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+    from tmuxllm.classifier import PatternMatcher
 
-    m = PatternMatcher(DEFAULT_PATTERNS)
+    m = PatternMatcher(_local_test_pattern())
     text = "error: alpha\nsome text\nerror: beta\nerror: gamma"
     hits = m.scan(text)
     error_hits = [h for h in hits if h.name == "error"]
@@ -132,9 +153,9 @@ def test_matcher_sample_uses_first_match_line_when_multiple():
 
 
 def test_matcher_sample_truncated_to_120_chars():
-    from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
+    from tmuxllm.classifier import PatternMatcher
 
-    m = PatternMatcher(DEFAULT_PATTERNS)
+    m = PatternMatcher(_local_test_pattern())
     long_tail = "x" * 300
     text = f"padding\nerror: {long_tail}\nmore"
     hits = m.scan(text)
@@ -173,9 +194,11 @@ def test_matcher_propagates_priority_to_hit():
 
 
 def test_matcher_non_priority_hits_have_priority_false():
+    """yn_prompt is non-priority — it doesn't bypass settling, just wakes
+    the agent up to attend to a waiting prompt."""
     from tmuxllm.classifier import DEFAULT_PATTERNS, PatternMatcher
 
     m = PatternMatcher(DEFAULT_PATTERNS)
-    hits = m.scan("error: boom")
-    err_hit = next(h for h in hits if h.name == "error")
-    assert err_hit.priority is False
+    hits = m.scan("Continue? [y/N] ")
+    yn_hit = next(h for h in hits if h.name == "yn_prompt")
+    assert yn_hit.priority is False

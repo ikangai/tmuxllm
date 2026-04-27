@@ -505,55 +505,62 @@ async def test_regex_pass_propagates_priority_to_event_payload():
     assert match_event.payload.get("priority") is True
 
 
-async def test_regex_pass_does_not_re_emit_for_unchanged_match():
-    """Real-use bug: a sticky pattern in pane scrollback (e.g. postfix's
-    'fatal: unable to use my own hostname') was firing PATTERN_MATCH on
-    every scan at up to 10 Hz, which set the interrupt every time and
-    starved wait_for_settling — the agent hung indefinitely between
-    decisions despite the pane being functionally idle.
+def _yn_only_patterns():
+    """Test fixture: a single non-priority interactive pattern. Used to
+    exercise scanner edge-trigger semantics without depending on which
+    informational patterns ship in DEFAULT_PATTERNS."""
+    import re as _re
 
-    Edge-trigger semantics: emit on a NEW hit (pattern wasn't matching
-    last scan, or matches different text now), suppress on identical
-    repeats."""
-    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.classifier import Pattern
+
+    return (Pattern("yn_prompt", _re.compile(r"\[y/N\]", _re.IGNORECASE)),)
+
+
+async def test_regex_pass_does_not_re_emit_for_unchanged_match():
+    """Real-use bug, archived: a sticky HIGH-tier pattern in pane scroll-
+    back was firing PATTERN_MATCH on every scan at up to 10 Hz,
+    starving wait_for_settling. Two complementary fixes landed:
+      1. Edge-trigger in RegexScanner — only emit on transitions
+         (this test covers it).
+      2. Demote informational patterns (error/fatal/perm_denied) out
+         of DEFAULT_PATTERNS entirely — see classifier.py docstring."""
     from tmuxllm.sensor import RegexScanner
 
     events: list = []
 
     async def fake_capture() -> str:
-        return "fatal: unable to use my own hostname"
+        return "Continue? [y/N] "
 
     scanner = RegexScanner(
-        DEFAULT_PATTERNS,
+        _yn_only_patterns(),
         capture=fake_capture,
         on_event=events.append,
-        min_interval_s=0.0,  # disable debounce so we can run multiple scans tightly
+        min_interval_s=0.0,
     )
     await scanner.scan_once()
     await scanner.scan_once()
     await scanner.scan_once()
     await scanner.scan_once()
 
-    fatal_events = [e for e in events if e.payload.get("name") == "fatal"]
-    assert len(fatal_events) == 1, (
+    yn_events = [e for e in events if e.payload.get("name") == "yn_prompt"]
+    assert len(yn_events) == 1, (
         f"sticky pattern should fire exactly once across repeated scans; "
-        f"got {len(fatal_events)} events"
+        f"got {len(yn_events)} events"
     )
 
 
 async def test_regex_pass_re_emits_when_sample_changes():
-    """If the matched line changes (e.g. a fresh error scrolled into
-    view), the scanner should emit a new event — that's a real
-    transition the LLM hasn't seen yet."""
-    from tmuxllm.classifier import DEFAULT_PATTERNS
+    """If the matched line changes (e.g. a fresh prompt scrolled into
+    view), the scanner should emit a new event — a real transition
+    the LLM hasn't seen yet."""
     from tmuxllm.sensor import RegexScanner
 
     events: list = []
     captures = iter(
         [
-            "error: first failure",
-            "error: first failure",  # unchanged → no new event
-            "error: second failure",  # different sample → new event
+            "first prompt: Continue? [y/N]",
+            "first prompt: Continue? [y/N]",  # unchanged → no new event
+            "second prompt: Replace? [y/N]",  # different sample → new event
         ],
     )
 
@@ -561,7 +568,7 @@ async def test_regex_pass_re_emits_when_sample_changes():
         return next(captures)
 
     scanner = RegexScanner(
-        DEFAULT_PATTERNS,
+        _yn_only_patterns(),
         capture=fake_capture,
         on_event=events.append,
         min_interval_s=0.0,
@@ -570,24 +577,23 @@ async def test_regex_pass_re_emits_when_sample_changes():
     await scanner.scan_once()
     await scanner.scan_once()
 
-    err_events = [e for e in events if e.payload.get("name") == "error"]
-    assert len(err_events) == 2, "should emit on first appearance + on sample change"
-    assert "first" in err_events[0].payload["sample"]
-    assert "second" in err_events[1].payload["sample"]
+    yn_events = [e for e in events if e.payload.get("name") == "yn_prompt"]
+    assert len(yn_events) == 2, "should emit on first appearance + on sample change"
+    assert "Continue" in yn_events[0].payload["sample"]
+    assert "Replace" in yn_events[1].payload["sample"]
 
 
 async def test_regex_pass_re_emits_after_pattern_clears_and_returns():
     """If the pattern disappears from the pane and returns later, that's
     a fresh transition — emit again."""
-    from tmuxllm.classifier import DEFAULT_PATTERNS
     from tmuxllm.sensor import RegexScanner
 
     events: list = []
     captures = iter(
         [
-            "error: boom",
+            "Continue? [y/N]",
             "all clear",  # pattern disappears
-            "error: boom",  # same text, but absent in between → fresh transition
+            "Continue? [y/N]",  # same text, but absent in between → fresh transition
         ],
     )
 
@@ -595,7 +601,7 @@ async def test_regex_pass_re_emits_after_pattern_clears_and_returns():
         return next(captures)
 
     scanner = RegexScanner(
-        DEFAULT_PATTERNS,
+        _yn_only_patterns(),
         capture=fake_capture,
         on_event=events.append,
         min_interval_s=0.0,
@@ -604,23 +610,25 @@ async def test_regex_pass_re_emits_after_pattern_clears_and_returns():
     await scanner.scan_once()
     await scanner.scan_once()
 
-    err_events = [e for e in events if e.payload.get("name") == "error"]
-    assert len(err_events) == 2, "absent → present transitions must re-emit"
+    yn_events = [e for e in events if e.payload.get("name") == "yn_prompt"]
+    assert len(yn_events) == 2, "absent → present transitions must re-emit"
 
 
 async def test_regex_pass_non_priority_events_have_priority_false():
+    """yn_prompt is non-priority — it doesn't bypass settling, just signals
+    the agent to attend to a waiting prompt."""
     from tmuxllm.classifier import DEFAULT_PATTERNS
     from tmuxllm.sensor import RegexScanner
 
     events: list = []
 
     async def fake_capture() -> str:
-        return "error: boom"
+        return "Continue? [y/N] "
 
     scanner = RegexScanner(DEFAULT_PATTERNS, capture=fake_capture, on_event=events.append)
     await scanner.scan_once()
-    err_event = next(e for e in events if e.payload.get("name") == "error")
-    assert err_event.payload.get("priority") is False
+    yn_event = next(e for e in events if e.payload.get("name") == "yn_prompt")
+    assert yn_event.payload.get("priority") is False
 
 
 async def test_regex_pass_debounce_survives_wallclock_jump(monkeypatch):
