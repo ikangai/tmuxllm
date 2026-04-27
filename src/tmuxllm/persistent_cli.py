@@ -108,14 +108,29 @@ def _spawn_tmux_session(cwd: str) -> tuple[str, str]:
     return socket, pane
 
 
-def cmd_spawn(name: str, profile: str | None) -> int:
+def cmd_spawn(
+    name: str,
+    profile: str | None,
+    *,
+    persona_file: str | None = None,
+    bootstrap: str | None = None,
+) -> int:
     """Start a persistent agent.
 
     1. Validate name, refuse if an alive agent already owns it.
     2. (Re)create the agent dir + inbox/outbox + FIFO.
     3. Spawn a dedicated tmux session+pane (isolated socket).
-    4. Fork the supervisor as a detached child process.
-    5. Wait briefly for the supervisor to register its pid; report.
+    4. Optionally install a persona at `<agent-dir>/AGENTS.md`.
+    5. Fork the supervisor as a detached child process.
+    6. Wait briefly for the supervisor to register its pid.
+    7. Optionally drop a `bootstrap` task envelope in the inbox so the
+       agent has its first job lined up before any send call.
+
+    Phase 5: `persona_file` is the file-convention precondition for
+    spawn-archetype skills (calendar / email / code-review etc.) to
+    write a role-shaped persona at spawn time. `bootstrap` lets a
+    spawning skill carry one-shot setup work in the same call as the
+    spawn (the agent picks it up immediately on supervisor start).
     """
     if not p.is_valid_agent_name(name):
         return _die(
@@ -124,6 +139,11 @@ def cmd_spawn(name: str, profile: str | None) -> int:
         )
     if p.is_supervisor_alive(name):
         return _die(f"agent {name!r} is already running")
+
+    # Persona file validation up-front — fail before spawning tmux so
+    # we don't leave a half-spawned agent on a typo'd path.
+    if persona_file is not None and not Path(persona_file).is_file():
+        return _die(f"persona file not found: {persona_file}", code=2)
 
     base = p.agent_dir(name)
     # Clean stale state from a previous supervisor that crashed.
@@ -144,6 +164,12 @@ def cmd_spawn(name: str, profile: str | None) -> int:
     p.pane_file(name).write_text(pane)
     if profile:
         p.profile_file(name).write_text(profile)
+
+    # Install the persona BEFORE the supervisor starts so the very
+    # first task the agent processes already has the role-shaped
+    # system prompt threaded in.
+    if persona_file is not None:
+        shutil.copyfile(persona_file, base / "AGENTS.md")
 
     # Spawn the supervisor as a detached child. Factored out so tests
     # can fake just this call without hitting subprocess.Popen
@@ -171,6 +197,19 @@ def cmd_spawn(name: str, profile: str | None) -> int:
                 f"  send: tmuxllm send {name} '<goal>'\n  attach: tmux -L {socket} attach -t agent",
                 file=sys.stderr,
             )
+            # Bootstrap task: drop directly into the inbox + signal the
+            # FIFO. The supervisor's drain-pending pass on startup will
+            # pick it up before its first FIFO blocking read.
+            if bootstrap is not None:
+                task = p.TaskEnvelope(
+                    id=p.make_task_id(),
+                    goal=bootstrap,
+                    created_at=time.time(),
+                )
+                p.write_task(name, task)
+                with contextlib.suppress(FileNotFoundError, BrokenPipeError, OSError):
+                    p.signal_inbox(name)
+                print(f"  bootstrap task: {task.id}", file=sys.stderr)
             return 0
         time.sleep(0.05)
     return _die("supervisor did not register within 5s")
@@ -318,8 +357,34 @@ def main(argv: list[str]) -> int:
         ap = argparse.ArgumentParser(prog="tmuxllm spawn")
         ap.add_argument("name")
         ap.add_argument("--profile", default=None)
+        ap.add_argument(
+            "--persona-file",
+            default=None,
+            metavar="PATH",
+            help=(
+                "Install PATH as <agent-dir>/AGENTS.md so every per-task "
+                "tmuxllm invocation threads it as the agent's persona. "
+                "Used by spawn-archetype skills to give the agent a role-"
+                "shaped system prompt at spawn time."
+            ),
+        )
+        ap.add_argument(
+            "--bootstrap",
+            default=None,
+            metavar="GOAL",
+            help=(
+                "Drop a task envelope with this goal in the inbox at "
+                "spawn time so the agent processes it on supervisor "
+                "startup, before any external `tmuxllm send` calls."
+            ),
+        )
         a = ap.parse_args(rest)
-        return cmd_spawn(a.name, a.profile)
+        return cmd_spawn(
+            a.name,
+            a.profile,
+            persona_file=a.persona_file,
+            bootstrap=a.bootstrap,
+        )
 
     if verb == "list":
         return cmd_list()

@@ -175,6 +175,88 @@ def test_spawn_refuses_when_already_running(runtime_dir, capsys):
     assert "already running" in capsys.readouterr().err
 
 
+def test_spawn_with_persona_file_installs_agents_md(runtime_dir, tmp_path, monkeypatch):
+    """Phase 5: --persona-file PATH copies the file to <agent-dir>/AGENTS.md
+    BEFORE the supervisor starts, so the very first task picks up the
+    role-shaped persona."""
+    monkeypatch.setattr(pc, "_spawn_tmux_session", lambda _cwd: ("test-sock", "%99"))
+
+    class StubProc:
+        def __init__(self, name):
+            self.pid = os.getpid()
+            self.returncode = None
+            p.pid_file(name).write_text(str(os.getpid()))
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(pc, "_launch_supervisor", lambda n, _log: StubProc(n))
+
+    persona_src = tmp_path / "calendar-persona.md"
+    persona_src.write_text("CALENDAR PERSONA — gcalcli first")
+
+    rc = pc.cmd_spawn("calendar", profile=None, persona_file=str(persona_src))
+    assert rc == 0
+    installed = p.agent_dir("calendar") / "AGENTS.md"
+    assert installed.read_text() == "CALENDAR PERSONA — gcalcli first"
+
+
+def test_spawn_with_persona_file_missing_fails_before_tmux(runtime_dir, monkeypatch):
+    """Validate persona_file up-front so a typo doesn't leave a half-
+    spawned agent on the filesystem with a missing pane."""
+    spawn_called = [False]
+
+    def fake_spawn(_cwd):
+        spawn_called[0] = True
+        return ("test-sock", "%99")
+
+    monkeypatch.setattr(pc, "_spawn_tmux_session", fake_spawn)
+
+    rc = pc.cmd_spawn("alpha", profile=None, persona_file="/nope/missing.md")
+    assert rc == 2
+    assert spawn_called[0] is False, "tmux must not be spawned when persona is invalid"
+    assert not p.agent_dir("alpha").exists()
+
+
+def test_spawn_with_bootstrap_drops_task_in_inbox(runtime_dir, monkeypatch):
+    """--bootstrap GOAL queues a first task in the inbox at spawn time
+    so the supervisor's drain-pending pass picks it up before its
+    first FIFO read."""
+    monkeypatch.setattr(pc, "_spawn_tmux_session", lambda _cwd: ("test-sock", "%99"))
+
+    class StubProc:
+        def __init__(self, name):
+            self.pid = os.getpid()
+            self.returncode = None
+            p.pid_file(name).write_text(str(os.getpid()))
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(pc, "_launch_supervisor", lambda n, _log: StubProc(n))
+
+    rc = pc.cmd_spawn("monitor", profile=None, bootstrap="watch /var/log/syslog")
+    assert rc == 0
+
+    inbox = list(p.inbox_dir("monitor").iterdir())
+    assert len(inbox) == 1
+    env = p.TaskEnvelope.from_json(inbox[0].read_text())
+    assert env.goal == "watch /var/log/syslog"
+
+
+def test_spawn_help_documents_new_flags(capsys):
+    """`tmuxllm spawn --help` should mention the Phase 5 flags so users
+    discover them without reading source. Argparse exits via SystemExit
+    on --help; we capture the printed help text."""
+    with pytest.raises(SystemExit) as ei:
+        pc.main(["spawn", "--help"])
+    # argparse uses code=0 for --help.
+    assert ei.value.code == 0
+    out = capsys.readouterr().out
+    assert "--persona-file" in out
+    assert "--bootstrap" in out
+
+
 def test_spawn_creates_dir_layout_and_starts_supervisor(
     runtime_dir,
     monkeypatch,
@@ -285,7 +367,9 @@ def test_spawn_pane_survives_inner_shell_exit(runtime_dir, monkeypatch):
         # Sanity: pane exists.
         list_panes = subprocess.run(
             ["tmux", "-L", socket, "list-panes", "-t", "agent"],
-            capture_output=True, text=True, check=True,
+            capture_output=True,
+            text=True,
+            check=True,
         )
         assert pane in list_panes.stdout
 
@@ -301,21 +385,24 @@ def test_spawn_pane_survives_inner_shell_exit(runtime_dir, monkeypatch):
 
         list_panes2 = subprocess.run(
             ["tmux", "-L", socket, "list-panes", "-t", "agent"],
-            capture_output=True, text=True, check=False,
+            capture_output=True,
+            text=True,
+            check=False,
         )
         assert list_panes2.returncode == 0, "tmux session died — respawn loop is broken"
         assert pane in list_panes2.stdout
 
         # The respawned shell should accept commands.
         subprocess.run(
-            ["tmux", "-L", socket, "send-keys", "-t", pane,
-             "echo SURVIVED_$$", "Enter"],
+            ["tmux", "-L", socket, "send-keys", "-t", pane, "echo SURVIVED_$$", "Enter"],
             check=True,
         )
         time.sleep(0.3)
         capture = subprocess.run(
             ["tmux", "-L", socket, "capture-pane", "-t", pane, "-p"],
-            capture_output=True, text=True, check=True,
+            capture_output=True,
+            text=True,
+            check=True,
         )
         assert "SURVIVED_" in capture.stdout, (
             f"respawned shell didn't accept commands. capture:\n{capture.stdout}"
