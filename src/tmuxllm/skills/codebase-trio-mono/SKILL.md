@@ -1,6 +1,7 @@
 ---
 name: codebase-trio-mono
 description: Single-conversation role-cycling variant of codebase-trio — one tmuxllm agent performs writer and reviewer roles in sequence, with role briefs loaded substrate-purely from roles/*.md
+capabilities: [shell]
 ---
 
 # Codebase Trio Mono

@@ -136,6 +136,118 @@ def test_discover_skills_does_not_recurse_into_skill_subdirs(tmp_path):
     assert names == {"outer"}
 
 
+def test_parse_skill_reads_capabilities_field(tmp_path):
+    """Phase 5 piece 6: SkillSpec carries the declared capability tuple."""
+    skill_dir = tmp_path / "x"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: x\ndescription: t\ncapabilities: [shell, agent-spawn, mcp:gmail]\n---\nbody\n",
+    )
+    spec = parse_skill(skill_dir)
+    assert spec.capabilities == ("shell", "agent-spawn", "mcp:gmail")
+
+
+def test_parse_skill_capabilities_default_empty(tmp_path):
+    """Skills without a `capabilities` field get an empty tuple (no
+    declared capabilities yet — backward compat with skills authored
+    before Phase 5 piece 6)."""
+    skill_dir = tmp_path / "x"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: x\ndescription: t\n---\nbody\n",
+    )
+    spec = parse_skill(skill_dir)
+    assert spec.capabilities == ()
+
+
+def test_parse_skill_warns_on_unknown_capability(tmp_path, capsys):
+    """Typo guard: unknown capability strings get a stderr warning,
+    but the parse still succeeds (Phase 5 is warn-only)."""
+    skill_dir = tmp_path / "x"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: x\n"
+        "description: t\n"
+        "capabilities: [shell, agent_spawn]\n"  # underscore typo
+        "---\nbody\n",
+    )
+    spec = parse_skill(skill_dir)
+    assert spec.capabilities == ("shell", "agent_spawn")
+    err = capsys.readouterr().err
+    assert "agent_spawn" in err
+    assert "unknown capability" in err
+
+
+def test_parse_skill_accepts_mcp_subcategory(tmp_path, capsys):
+    """`mcp:<server>` is open-ended — any service name is accepted
+    without warning so users can declare service-specific MCP usage
+    without a vocabulary gate."""
+    skill_dir = tmp_path / "x"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: x\ndescription: t\ncapabilities: [shell, mcp:datadog, mcp:notion]\n---\nbody\n",
+    )
+    spec = parse_skill(skill_dir)
+    assert spec.capabilities == ("shell", "mcp:datadog", "mcp:notion")
+    err = capsys.readouterr().err
+    assert "unknown capability" not in err
+
+
+def test_parse_skill_rejects_quoted_empty_mcp(tmp_path, capsys):
+    """The bare token `mcp` is the umbrella capability and accepted.
+    A quoted `'mcp:'` (empty server name) is invalid — warn. (The
+    unquoted `mcp:` parses as a YAML mapping and gets caught by the
+    non-string-entry filter, see test_parse_skill_warns_on_non_string_entry.)"""
+    skill_dir = tmp_path / "x"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: x\ndescription: t\ncapabilities: ['mcp:']\n---\nbody",
+    )
+    parse_skill(skill_dir)
+    assert "unknown capability" in capsys.readouterr().err
+
+
+def test_parse_skill_warns_on_non_string_entry(tmp_path, capsys):
+    """Defensive: a YAML quirk that turns an entry into a dict (e.g.
+    `mcp:` without quotes) shouldn't crash. Warn + skip the entry."""
+    skill_dir = tmp_path / "x"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: x\ndescription: t\ncapabilities: [mcp:]\n---\nbody",
+    )
+    spec = parse_skill(skill_dir)
+    assert spec.capabilities == ()
+    assert "must be a string" in capsys.readouterr().err
+
+
+def test_parse_skill_handles_non_list_capabilities(tmp_path, capsys):
+    """Defensive: capabilities being a non-list (e.g. string from a
+    poorly-converted YAML) shouldn't crash — warn and treat as empty."""
+    skill_dir = tmp_path / "x"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: x\ndescription: t\ncapabilities: shell\n---\nbody",
+    )
+    spec = parse_skill(skill_dir)
+    assert spec.capabilities == ()
+    assert "must be a list" in capsys.readouterr().err
+
+
+def test_bundled_skills_declare_capabilities():
+    """All bundled skills should now have capabilities declared.
+    Catches regressions where a new bundled skill is added without
+    annotating its capabilities."""
+    from pathlib import Path as _P
+
+    from tmuxllm.skills import discover_skills as _disc
+
+    bundled_root = _P(__file__).parent.parent / "src" / "tmuxllm" / "skills"
+    skills = _disc([bundled_root])
+    missing = [s.name for s in skills if not s.capabilities]
+    assert missing == [], f"bundled skills missing capabilities: {missing}"
+
+
 def test_discover_skills_deeply_nested_namespaces(tmp_path):
     """Multi-level namespacing: `email/clients/mutt/send` is reachable."""
     leaf = tmp_path / "email" / "clients" / "mutt" / "send"

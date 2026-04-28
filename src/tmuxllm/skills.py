@@ -16,10 +16,46 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
+
+
+# Phase 5 piece 6: capability vocabulary. Skills declare what they need
+# in their frontmatter:
+#
+#   capabilities: [shell, agent-spawn]
+#
+# Phase 5 is warn-only — discovery prints a stderr warning when a skill
+# declares an unknown capability (typo guard) but never refuses to load.
+# Phase 6 will hard-fail on undeclared use of a privileged capability.
+#
+# Categories:
+#  - shell: arbitrary shell access (the default for any run.sh skill)
+#  - network: makes outbound network requests (curl, gh, gcloud, etc.)
+#  - agent-spawn / agent-send / agent-wait / agent-kill / agent-list:
+#       uses the corresponding tmuxllm persistent-agent verb
+#  - skill-invoke: invokes other skills (composition-pattern signal)
+#  - mcp / mcp:<server>: uses an MCP server via tmuxllm-mcp-call (Phase 3)
+#
+# Open-ended `mcp:<server>` strings are accepted (any string starting
+# with `mcp:` is treated as a service-specific MCP capability). Other
+# unknown strings get a warning.
+KNOWN_CAPABILITIES: frozenset[str] = frozenset(
+    {
+        "shell",
+        "network",
+        "agent-spawn",
+        "agent-send",
+        "agent-wait",
+        "agent-kill",
+        "agent-list",
+        "skill-invoke",
+        "mcp",
+    },
+)
 
 
 def default_skill_dirs() -> list[Path]:
@@ -43,15 +79,36 @@ def default_skill_dirs() -> list[Path]:
 
 @dataclass(frozen=True)
 class SkillSpec:
-    """A parsed skill — frontmatter metadata + body text + filesystem path."""
+    """A parsed skill — frontmatter metadata + body text + filesystem path.
+
+    `capabilities` (Phase 5 piece 6): tuple of capability strings the
+    skill declares. Empty by default — a skill that doesn't list
+    capabilities is treated as 'unspecified' (warn-only in Phase 5,
+    hard-fail in Phase 6 if it tries to use a privileged verb).
+    """
 
     name: str
     description: str
     path: Path
     body: str
+    capabilities: tuple[str, ...] = field(default_factory=tuple)
 
 
 _FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n?(.*)", re.DOTALL)
+
+
+def _is_known_capability(cap: str) -> bool:
+    """Recognise capability strings.
+
+    Whitelisted in `KNOWN_CAPABILITIES`, OR the open-ended
+    `mcp:<server>` form (any service name after a `mcp:` prefix is
+    accepted; the warn-only check just confirms the prefix is valid).
+    """
+    if cap in KNOWN_CAPABILITIES:
+        return True
+    if cap.startswith("mcp:") and len(cap) > len("mcp:"):
+        return True
+    return False
 
 
 def parse_skill(skill_dir: Path) -> SkillSpec:
@@ -62,6 +119,12 @@ def parse_skill(skill_dir: Path) -> SkillSpec:
     metadata being well-formed. Unknown frontmatter keys (including the
     historical `class:` field) are tolerated — they're informational and
     no tooling branches on them.
+
+    Phase 5 piece 6: reads the optional `capabilities` list. Unknown
+    capability strings get a stderr warning (typo guard) but the parse
+    still succeeds — Phase 5 is warn-only. The capability check is
+    static (frontmatter contents only); it doesn't grep the run.sh for
+    undeclared use yet — that's Phase 6 territory.
     """
     md = (skill_dir / "SKILL.md").read_text()
     m = _FRONTMATTER_RE.match(md)
@@ -71,11 +134,41 @@ def parse_skill(skill_dir: Path) -> SkillSpec:
             f"(must start with `---\\n<yaml>\\n---\\n`)",
         )
     frontmatter = yaml.safe_load(m.group(1)) or {}
+
+    # Capabilities: tolerate missing field or non-list (treat as empty).
+    raw_caps = frontmatter.get("capabilities") or []
+    if not isinstance(raw_caps, list):
+        print(
+            f"tmuxllm-skill: {skill_dir / 'SKILL.md'}: `capabilities` must be "
+            f"a list, got {type(raw_caps).__name__} — ignoring",
+            file=sys.stderr,
+        )
+        raw_caps = []
+    capabilities: list[str] = []
+    for cap in raw_caps:
+        if not isinstance(cap, str):
+            print(
+                f"tmuxllm-skill: {skill_dir / 'SKILL.md'}: capability entry "
+                f"{cap!r} must be a string — skipping",
+                file=sys.stderr,
+            )
+            continue
+        if not _is_known_capability(cap):
+            print(
+                f"tmuxllm-skill: {skill_dir / 'SKILL.md'}: unknown capability "
+                f"{cap!r} (known: {sorted(KNOWN_CAPABILITIES)}, plus "
+                f"`mcp:<server>` for service-specific MCP). Phase 5 is "
+                f"warn-only; the skill will load.",
+                file=sys.stderr,
+            )
+        capabilities.append(cap)
+
     return SkillSpec(
         name=frontmatter["name"],
         description=frontmatter.get("description", ""),
         path=skill_dir,
         body=m.group(2),
+        capabilities=tuple(capabilities),
     )
 
 

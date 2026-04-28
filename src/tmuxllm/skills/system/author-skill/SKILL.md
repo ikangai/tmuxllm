@@ -1,6 +1,7 @@
 ---
 name: system/author-skill
 description: This skill should be used when authoring a new skill in the tmuxllm skill library. Triggers include explicit requests like "create a skill for X" or "turn this workflow into a skill," and implicit cases where the root agent observes a workflow being done manually and recognizes it as a candidate for capture. Operates in two modes — from a description of intended behavior, or from a JSONL trace of a session that demonstrates the procedure.
+capabilities: [shell]
 ---
 
 # system/author-skill

@@ -1,6 +1,7 @@
 ---
 name: codebase-trio
 description: Two-agent codebase journal (writer + reviewer) over a deterministically pre-computed context bundle
+capabilities: [shell]
 ---
 
 # Codebase Trio (reformed 2026-04-27)

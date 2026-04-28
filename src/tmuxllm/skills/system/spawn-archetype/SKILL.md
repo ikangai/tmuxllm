@@ -1,6 +1,7 @@
 ---
 name: system/spawn-archetype
 description: Spawn a persistent named agent from a known role archetype (calendar, email, code-review, monitor, scheduler). Reads the archetype's markdown template, asks the user the domain questions it names, composes a role-shaped persona, then calls `system/spawn-agent` to spawn with that persona installed. Use when the user says "set up a calendar agent", "give me an email assistant", "spawn a code-review bot", etc.
+capabilities: [shell, skill-invoke, agent-spawn]
 ---
 
 # system/spawn-archetype

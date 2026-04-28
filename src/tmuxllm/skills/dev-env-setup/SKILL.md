@@ -1,6 +1,7 @@
 ---
 name: dev-env-setup
 description: Create a fresh venv, editable-install a Python project, and run its test suite — pure shell, zero LLM calls
+capabilities: [shell]
 ---
 
 # Dev Env Setup

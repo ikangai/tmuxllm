@@ -1,6 +1,7 @@
 ---
 name: system/spawn-agent
 description: Spawn a persistent named tmuxllm agent (background supervisor + tmux pane + inbox/outbox). Wraps `tmuxllm spawn` with the conventional flags for installing a per-agent persona and a one-shot bootstrap task. Use when you want a long-running agent that holds shell state across tasks (calendar, email, monitor, code-review) — not for one-shot ad-hoc work, where `tmuxllm "<goal>"` is correct.
+capabilities: [shell, agent-spawn, agent-send]
 ---
 
 # system/spawn-agent
