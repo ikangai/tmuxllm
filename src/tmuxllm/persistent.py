@@ -137,7 +137,16 @@ class TaskEnvelope:
 
 @dataclass(frozen=True)
 class ResultEnvelope:
-    """Outbox result — what the supervisor writes after running a task."""
+    """Outbox result — what the supervisor writes after running a task.
+
+    `partial_work` (Phase 5 follow-up): True when the per-task tmuxllm
+    process crashed before emitting its own JSON envelope BUT had
+    already produced one or more dispatched decisions visible in the
+    session log. The supervisor then synthesises an error envelope with
+    `decisions` populated from the session log scan rather than 0, so
+    rate-limit / network failures don't wipe the work-in-progress
+    record. Defaults False (clean done() emissions never set it).
+    """
 
     id: str
     status: str  # "success" | "failure" | "error"
@@ -147,6 +156,7 @@ class ResultEnvelope:
     started_at: float
     completed_at: float
     meta: dict = field(default_factory=dict)
+    partial_work: bool = False
 
     def to_json(self) -> str:
         return json.dumps(
@@ -159,6 +169,7 @@ class ResultEnvelope:
                 "started_at": self.started_at,
                 "completed_at": self.completed_at,
                 "meta": self.meta,
+                "partial_work": self.partial_work,
             },
         )
 
@@ -174,6 +185,7 @@ class ResultEnvelope:
             started_at=d["started_at"],
             completed_at=d["completed_at"],
             meta=d.get("meta", {}),
+            partial_work=d.get("partial_work", False),
         )
 
 

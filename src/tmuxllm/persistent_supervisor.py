@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 from . import persistent as p
 
@@ -50,6 +51,17 @@ def _default_runner(name: str, task: p.TaskEnvelope) -> dict:
             "tokens": _empty_tokens(),
         }
 
+    # Per-task session log (Phase 5 follow-up). When tmuxllm crashes
+    # before emitting its own JSON envelope (rate-limit, network
+    # failure, kill -9), the session log up to the crash point is
+    # the only record of what work happened. Pin it to a known path
+    # under the agent dir so we can read it back on error and surface
+    # the dispatched-decisions count via partial_work, instead of
+    # synthesising decisions=0 and losing the work-in-progress record.
+    sessions_dir = p.agent_dir(name) / "sessions"
+    sessions_dir.mkdir(exist_ok=True)
+    session_log = sessions_dir / f"{task.id}.jsonl"
+
     cmd = [
         "tmuxllm",
         "--pane",
@@ -58,6 +70,8 @@ def _default_runner(name: str, task: p.TaskEnvelope) -> dict:
         socket,
         "--json",
         "--no-dispatch",
+        "--session-log",
+        str(session_log),
     ]
     profile_path = p.profile_file(name)
     if profile_path.is_file():
@@ -93,15 +107,49 @@ def _default_runner(name: str, task: p.TaskEnvelope) -> dict:
         parsed.setdefault("tokens", _empty_tokens())
         return parsed
 
+    # No JSON envelope on stdout — tmuxllm crashed mid-stream. Recover
+    # what we can from the session log so the user sees that work
+    # actually happened (and how much) rather than a misleading
+    # "decisions=0" envelope.
+    decisions_observed = _count_decisions_in_session_log(session_log)
     return {
         "status": "error",
         "summary": (
             f"tmuxllm exited {proc.returncode} with no JSON envelope; "
             f"stderr tail: {proc.stderr[-200:].strip()}"
         ),
-        "decisions": 0,
+        "decisions": decisions_observed,
         "tokens": _empty_tokens(),
+        "partial_work": decisions_observed > 0,
     }
+
+
+def _count_decisions_in_session_log(path: Path) -> int:
+    """Count `type: decision` records in a JSONL session log.
+
+    JSONL is line-oriented; even if the file is truncated mid-write
+    (process killed -9), all lines up to the kill are complete. Bad
+    lines are silently skipped — better to under-report than crash
+    while synthesising the error envelope.
+    """
+    if not path.is_file():
+        return 0
+    n = 0
+    try:
+        with path.open() as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("type") == "decision":
+                    n += 1
+    except OSError:
+        return 0
+    return n
 
 
 def _empty_tokens() -> dict:
@@ -155,6 +203,7 @@ def _process_pending(name: str, runner: TaskRunner) -> int:
             started_at=started,
             completed_at=completed,
             meta=task.meta,
+            partial_work=result_data.get("partial_work", False),
         )
         p.write_result(name, result)
         # Remove the task envelope only after the result is durable.

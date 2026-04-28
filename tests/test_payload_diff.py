@@ -337,6 +337,55 @@ async def test_build_rich_payload_no_warning_for_diverse_actions(tmp_path):
     assert "repetition_warning" not in payload
 
 
+async def test_build_rich_payload_emits_pane_bloat_warning_above_threshold(tmp_path):
+    """Phase 5 follow-up: when visible + scrollback + pane_log totals
+    exceed _PANE_BLOAT_THRESHOLD_CHARS, surface pane_bloat_warning so
+    the LLM can stop dumping content into the pane and switch to
+    file-helpers + brief status. yt-soak's 49 KB transcript was the
+    motivating real-use trigger."""
+    # Stuff the pane_log past the 20 KB threshold.
+    big = "X" * 25_000
+    pane_log_file = tmp_path / "pane.log"
+    pane_log_file.write_text(big)
+    stub = _StubTmuxWithPaneLog(
+        pane_log_path=pane_log_file,
+        scrollback_text="modest scrollback\n",
+        visible_text="prompt $ ",
+    )
+    payload = await build_rich_payload(
+        tmux=stub,  # type: ignore[arg-type]
+        pane="%0",
+        state=AgentState(),
+        action_history=[],
+        goal="x",
+    )
+    assert "pane_bloat_warning" in payload
+    warning = payload["pane_bloat_warning"]
+    assert "PANE BLOAT" in warning
+    assert "head" in warning  # prescribes the right alternatives
+    assert "clear" in warning
+
+
+async def test_build_rich_payload_no_pane_bloat_warning_below_threshold(tmp_path):
+    """Normal CLI activity (a few hundred lines) must not trigger.
+    False positives would teach the LLM to ignore the field."""
+    pane_log_file = tmp_path / "pane.log"
+    pane_log_file.write_text("normal output\n" * 100)  # ~1.4 KB
+    stub = _StubTmuxWithPaneLog(
+        pane_log_path=pane_log_file,
+        scrollback_text="normal output\n" * 100,
+        visible_text="$ ",
+    )
+    payload = await build_rich_payload(
+        tmux=stub,  # type: ignore[arg-type]
+        pane="%0",
+        state=AgentState(),
+        action_history=[],
+        goal="x",
+    )
+    assert "pane_bloat_warning" not in payload
+
+
 async def test_build_rich_payload_no_warning_below_threshold(tmp_path):
     """Two repeats isn't enough — sometimes a retry is genuine. The
     threshold is tuned so legitimate retries don't fire but a confused

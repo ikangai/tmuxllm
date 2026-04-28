@@ -120,6 +120,49 @@ class ActionRecord:
 _REPETITION_THRESHOLD = 3
 _REPETITION_WINDOW = 5
 
+# Pane-bloat threshold (bytes). Triggered when visible + scrollback +
+# pane_log combined exceeds this size — a signal that long content
+# (transcripts, log dumps, file bodies) has accumulated in the pane
+# and every subsequent observation will pay for it. Real-use trigger:
+# yt-soak's 49 KB transcript stayed in pane scrollback after the
+# first task, blowing per-key prompt-token rate limits on every
+# subsequent decision. 20 KB is generous for normal CLI activity
+# (which rarely fills more than a few hundred lines of pane buffer)
+# but trips on long-content workloads where the LLM should be using
+# file-helpers instead.
+_PANE_BLOAT_THRESHOLD_CHARS = 20_000
+
+
+def _detect_pane_bloat(visible: str, scrollback: str, pane_log: str) -> str | None:
+    """Surface a warning when pane state has grown large.
+
+    Triggered when visible + scrollback + pane_log combined exceeds
+    `_PANE_BLOAT_THRESHOLD_CHARS`. Returns a human-readable string
+    naming the size and prescribing the file-helper pattern; returns
+    None below threshold (most observations).
+
+    Why: the persistent-agent pane retains state across tasks. Long
+    content (transcripts, log dumps, large file `cat`s) lingers in
+    scrollback / pane_log and gets re-billed in every subsequent LLM
+    call's observation payload. Surfacing a size signal explicitly
+    nudges the LLM toward 'write to a file, brief stdout' patterns
+    rather than dumping content into the pane.
+    """
+    total = len(visible) + len(scrollback) + len(pane_log)
+    if total < _PANE_BLOAT_THRESHOLD_CHARS:
+        return None
+    return (
+        f"PANE BLOAT WARNING: visible + scrollback + pane_log totals "
+        f"{total:,} bytes (~{total // 4:,} tokens). Every subsequent "
+        f"observation pays for this. Stop `cat`-ing large files into "
+        f"the pane. Use `head -N`, `tail -N`, `wc -l`, or write the "
+        f"content to a file (e.g. `cmd > /tmp/<file>`) and only print "
+        f"a brief status (file path, line count, 'OK') back to the "
+        f"pane. If a previous command dumped a long output, run "
+        f"`clear` to reset visible buffer (note: scrollback / pane_log "
+        f"still retain it, but new observations stop showing it)."
+    )
+
 
 def _detect_repetition(action_history: list[ActionRecord]) -> str | None:
     """Surface a warning when the LLM is mashing the same tool call.
@@ -232,6 +275,10 @@ async def build_rich_payload(
     repetition = _detect_repetition(action_history)
     if repetition is not None:
         payload["repetition_warning"] = repetition
+
+    bloat = _detect_pane_bloat(visible, scrollback_field, pane_log)
+    if bloat is not None:
+        payload["pane_bloat_warning"] = bloat
 
     # Guard the LiteLLM boundary: the payload must be JSON-serialisable.
     try:

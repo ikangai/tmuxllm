@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -195,6 +196,127 @@ def test_supervise_raises_if_agent_dir_missing(runtime_dir):
 
     with pytest.raises(FileNotFoundError):
         ps.supervise("nonexistent", runner=runner, max_iterations=0, setup_signals=False)
+
+
+def test_default_runner_recovers_decisions_from_session_log_on_crash(agent_alpha, monkeypatch):
+    """Phase 5 follow-up: when tmuxllm crashes before emitting its own
+    JSON envelope (rate-limit, network failure), the supervisor scans
+    the per-task session log and surfaces the decisions count via
+    `partial_work=True` rather than synthesising decisions=0."""
+    p.pane_file(agent_alpha).write_text("%0")
+    p.socket_file(agent_alpha).write_text("dummy")
+
+    captured_cmd: list = []
+
+    def fake_run(cmd, **_kwargs):
+        captured_cmd.extend(cmd)
+        # Find the --session-log path the supervisor passed and seed
+        # it with a few decision records before "crashing" tmuxllm.
+        i = cmd.index("--session-log")
+        log_path = Path(cmd[i + 1])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("w") as f:
+            f.write('{"type": "decision", "data": {"tool_call": {"name": "send_line"}}}\n')
+            f.write('{"type": "decision", "data": {"tool_call": {"name": "send_line"}}}\n')
+            f.write('{"type": "decision", "data": {"tool_call": {"name": "observe"}}}\n')
+            # Some non-decision entries to verify we filter
+            f.write('{"type": "event", "data": {"kind": "PROMPT_READY"}}\n')
+
+        class R:
+            returncode = 1  # tmuxllm crashed
+            stdout = ""  # no JSON envelope
+            stderr = "Rate limit exceeded\n"
+
+        return R()
+
+    monkeypatch.setattr(ps.subprocess, "run", fake_run)
+    result = ps._default_runner(
+        agent_alpha,
+        p.TaskEnvelope(id="t-crash", goal="g", created_at=0.0),
+    )
+    assert result["status"] == "error"
+    assert result["decisions"] == 3, "should count decisions from session log"
+    assert result["partial_work"] is True
+    assert "Rate limit" in result["summary"]
+
+
+def test_default_runner_no_partial_work_when_no_decisions_logged(agent_alpha, monkeypatch):
+    """A crash that happens before any decision was made (e.g. credit
+    error on the very first LLM call) leaves the session log empty.
+    `partial_work` must be False — there's nothing to recover."""
+    p.pane_file(agent_alpha).write_text("%0")
+    p.socket_file(agent_alpha).write_text("dummy")
+
+    def fake_run(cmd, **_kwargs):
+        # Don't write to the session log — simulate "crashed before
+        # any decision landed".
+        class R:
+            returncode = 1
+            stdout = ""
+            stderr = "credit error\n"
+
+        return R()
+
+    monkeypatch.setattr(ps.subprocess, "run", fake_run)
+    result = ps._default_runner(
+        agent_alpha,
+        p.TaskEnvelope(id="t-early-fail", goal="g", created_at=0.0),
+    )
+    assert result["decisions"] == 0
+    assert result["partial_work"] is False
+
+
+def test_default_runner_passes_session_log_flag_to_tmuxllm(agent_alpha, monkeypatch):
+    """The supervisor must thread --session-log to tmuxllm so the
+    partial-work recovery has data to scan."""
+    p.pane_file(agent_alpha).write_text("%0")
+    p.socket_file(agent_alpha).write_text("dummy")
+
+    captured_cmds: list = []
+
+    def fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+
+        class R:
+            returncode = 0
+            stdout = (
+                '{"status":"success","summary":"ok","decisions":1,'
+                '"tokens":{"input_tokens":0,"output_tokens":0,'
+                '"cache_read_tokens":0,"cache_creation_tokens":0}}'
+            )
+            stderr = ""
+
+        return R()
+
+    monkeypatch.setattr(ps.subprocess, "run", fake_run)
+    ps._default_runner(agent_alpha, p.TaskEnvelope(id="t1", goal="g", created_at=0.0))
+
+    cmd = captured_cmds[0]
+    assert "--session-log" in cmd
+    log_idx = cmd.index("--session-log") + 1
+    log_path = Path(cmd[log_idx])
+    # Path is per-task, under <agent-dir>/sessions/<task-id>.jsonl
+    assert log_path.name == "t1.jsonl"
+    assert log_path.parent.name == "sessions"
+
+
+def test_count_decisions_in_session_log_skips_malformed_lines(tmp_path):
+    """Malformed JSON lines (e.g. partial write at crash) must be
+    skipped rather than raise — we're already in the error-recovery
+    path, can't afford to crash here too."""
+    log = tmp_path / "x.jsonl"
+    log.write_text(
+        '{"type": "decision", "data": {}}\n'
+        "not valid json {{{\n"
+        '{"type": "decision", "data": {}}\n'
+        "\n"  # blank line
+        '{"type": "event", "data": {}}\n'
+    )
+    assert ps._count_decisions_in_session_log(log) == 2
+
+
+def test_count_decisions_in_session_log_returns_0_for_missing_file(tmp_path):
+    assert ps._count_decisions_in_session_log(tmp_path / "missing.jsonl") == 0
 
 
 def test_default_runner_passes_agent_persona_file_when_present(agent_alpha, monkeypatch):
