@@ -13,7 +13,7 @@ from .compactor import BackgroundCompactor, Summariser, make_haiku_summariser
 from .dispatcher import Dispatcher, DispatchResult, TmuxPaneExecutor
 from .gates import wait_for_settling
 from .installer import install_pane_hooks
-from .llm import CreditError, LiteLLMClient, LLMStream, UsageStats
+from .llm import CreditError, LiteLLMClient, LLMCallRecord, LLMCallSink, LLMStream, UsageStats
 from .llm_claude_cli import ClaudeCLIClient
 from .payload import ActionRecord, build_rich_payload
 from .pipeline import PipelineRunner
@@ -60,6 +60,29 @@ _DEFAULT_SYSTEM_PROMPT = (
     "with `<COMPRESSED:`, the scrollback content is identical to the tail of "
     "`current_observation.pane_log`; read `pane_log` for the actual bytes."
     " "
+    "A `bucket_release` field on the payload carries the trajectory of what "
+    "happened since the last wake — the structured drips (event kinds + "
+    "payloads + scores) that accumulated to tip the bucket, plus a `cause` "
+    '("capacity" / "max_wait" / "priority"). Read it alongside '
+    "`current_observation` (which is the ground-truth snapshot): the "
+    "snapshot tells you where things are now, the release tells you what "
+    "got you there in arrival order. The field is omitted when no new "
+    "release is available (re-wakes inside one cycle)."
+    " "
+    "Before acting on a non-trivial goal, plan: decompose into ordered steps "
+    "and identify unknowns — tools, services, or concepts the goal mentions "
+    "that you don't already know how to install or invoke. Resolve unknowns "
+    "FIRST; doing them last guarantees you discover blockers after sunk cost. "
+    'When the goal authorises installing tools ("install whatever you need" '
+    "or similar wording), the `needs_config` bail rule above does not apply: "
+    "`which X` returning empty is not a blocker, it is the start of an install "
+    "task. Visit the project source (clone the repo, read the README), try the "
+    "canonical install for its build system (npm/cargo/pip/go/make), and quote "
+    "the actual error if one surfaces. Calling `done(failure)` on a missing "
+    "tool before any real install attempt is a reasoning failure, not a tool "
+    "limitation. Prefer the `install-from-github` skill when the unknown is a "
+    "GitHub project."
+    " "
     "For coordination with another agent or process, default to shell-native "
     "IPC: named pipes (`mkfifo` + blocking `cat <fifo>`) for turn signals, "
     "regular files (with `tail -f`) for shared artifacts, signals "
@@ -99,17 +122,23 @@ class AgentResult:
 
     Subclasses nothing; `__str__` returns the legacy `"status: summary"`
     line so older callers (e2e tests, CLI prints) keep working. Added
-    fields (`total_usage`, `decisions`) are what a delegating caller —
-    another LLM using tmuxllm as a tool, or the JSON CLI mode — actually
-    needs: proof that the loop did work (decisions > 0), cost (tokens),
-    and a structured status discriminator they can branch on without
-    parsing strings.
+    fields (`total_usage`, `decisions`, `elapsed_s`, `cost_usd`) are what
+    a delegating caller — another LLM using tmuxllm as a tool, or the
+    JSON CLI mode — actually needs: proof that the loop did work
+    (decisions > 0), cost (tokens, dollars, wall time), and a structured
+    status discriminator they can branch on without parsing strings.
+
+    `cost_usd` is `None` when the model isn't priced by LiteLLM (local
+    Ollama / lmstudio / unknown providers) — distinct from `0.0`, which
+    means a known free-tier model ran successfully.
     """
 
     status: str  # "success" | "failure" | "error"
     summary: str
     total_usage: UsageStats
     decisions: int
+    elapsed_s: float = 0.0
+    cost_usd: float | None = None
 
     def __str__(self) -> str:
         return f"{self.status}: {self.summary}"
@@ -124,6 +153,11 @@ class AgentConfig:
     system_prompt: str = _DEFAULT_SYSTEM_PROMPT
     tmux_socket: str | None = None  # None → default tmux socket
     on_decision: Callable[[Decision], None] | None = None
+    # Per-LLM-call telemetry sink — receives one record per Reasoner stream
+    # AND per Compactor summariser invocation. Composes with the SessionLogger:
+    # `run_agent` always wires SessionLogger.log_llm_call as one consumer; if
+    # the caller sets this hook, both fire (e.g. CLI tracer + JSONL log).
+    on_llm_call: LLMCallSink | None = None
     # Structured session replay log (events + decisions + dispatch results)
     # for post-hoc analysis — design §8 known risk #7.
     # `session_log_enabled=False` → no file written (CLI `--no-session-log`).
@@ -142,6 +176,11 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
     `str(result)` yields the legacy "<status>: <summary>" line for
     callers that only want the human-readable form.
     """
+    # Wall-time anchor — captured before any provider/tmux setup so the
+    # elapsed value reflects the full run, including profile load and
+    # pane bring-up (the user paid for that latency, so it should show).
+    t0 = time.monotonic()
+
     profile = load_profile(resolve_profile(cfg.profile_path))
     t = TmuxClient(socket=cfg.tmux_socket)
     shell_pid = await t.pane_pid(cfg.pane)
@@ -195,6 +234,17 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
             scrollback_lines=profile.snapshot_scrollback_lines,
         )
 
+    # Compose the LLM-call sink: SessionLogger.log_llm_call always runs
+    # (it's the persistent JSONL audit trail); the caller's optional hook
+    # runs second so a CLI tracer can render a one-liner without losing
+    # the structured record. Sink is invoked synchronously from the LLM
+    # call wrapper, so neither consumer should do heavy I/O — both
+    # currently just append/print.
+    def _llm_call_sink(record: LLMCallRecord) -> None:
+        session_logger.log_llm_call(record)
+        if cfg.on_llm_call is not None:
+            cfg.on_llm_call(record)
+
     reasoner = Reasoner(
         llm=llm,
         state=state,
@@ -202,6 +252,8 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
         system_prompt=cfg.system_prompt,
         settling_window_s=profile.settling_window_ms / 1000,
         prompt_caching=profile.prompt_caching,
+        on_llm_call=_llm_call_sink,
+        model=profile.model,
     )
     executor = TmuxPaneExecutor(tmux=t, pane=cfg.pane, shell_pid=shell_pid)
     dispatcher = Dispatcher(state=state, executor=executor)
@@ -214,6 +266,7 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
             model=profile.haiku_fallback_model,
             api_base=profile.api_base,
             api_key=os.environ.get(api_key_env),
+            on_llm_call=_llm_call_sink,
         )
     compactor = BackgroundCompactor(
         state=state,
@@ -280,7 +333,9 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
                 pipeline.stop()
                 compactor.stop()
                 session_logger.close()
-                _emit_token_summary(state.total_usage)
+                elapsed_s = time.monotonic() - t0
+                cost_usd = _compute_cost_usd(profile.model, state.total_usage)
+                _emit_token_summary(state.total_usage, elapsed_s=elapsed_s, cost_usd=cost_usd)
     except BaseExceptionGroup as eg:
         # If the loop crashed because the provider rejected the call for
         # billing/credit reasons, return a clean structured result rather
@@ -297,6 +352,8 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
                 summary=f"insufficient credits: {credit}",
                 total_usage=state.total_usage,
                 decisions=decisions_count,
+                elapsed_s=time.monotonic() - t0,
+                cost_usd=_compute_cost_usd(profile.model, state.total_usage),
             )
         raise
 
@@ -305,6 +362,8 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
         summary=result["summary"],
         total_usage=state.total_usage,
         decisions=decisions_count,
+        elapsed_s=elapsed_s,
+        cost_usd=cost_usd,
     )
 
 
@@ -323,20 +382,75 @@ def _leaf_exceptions(eg: BaseExceptionGroup) -> list[BaseException]:
     return out
 
 
-def _emit_token_summary(total: UsageStats) -> None:
-    """One-line session token-spend summary to stderr.
+def _compute_cost_usd(model: str, total: UsageStats) -> float | None:
+    """Map (model, usage) → total USD via LiteLLM's price table.
 
-    No-op when the provider reported no usage (all zeros) so runs against
-    a pure-stub test or a provider without usage telemetry don't print a
-    misleading all-zeros line. Stderr, not stdout: the CLI already writes
-    the agent's success/failure string to stdout and that's the machine-
-    parseable result.
+    Returns `None` when the model isn't priced — local Ollama / lmstudio,
+    `claude-cli/...` (subscription billing, not metered), or any model
+    LiteLLM doesn't have an entry for. Distinct from `0.0`, which is a
+    legitimate result for a known free-tier model that ran with all
+    cache-read tokens.
+
+    Cost calculation is best-effort telemetry: it must never crash the
+    agent loop. Any exception from LiteLLM is swallowed and the field
+    becomes `None`.
     """
     if not total:
+        return None
+    # `claude-cli/...` profiles route through the Claude Code CLI on a
+    # flat-rate OAuth subscription — token counts come back from the CLI
+    # but there is no per-token charge on the user's account. Reporting a
+    # synthetic API-rate "cost" for these would be misleading.
+    if model.startswith("claude-cli/"):
+        return None
+    try:
+        import litellm
+
+        prompt_cost, completion_cost = litellm.cost_per_token(
+            model=model,
+            prompt_tokens=total.input_tokens,
+            completion_tokens=total.output_tokens,
+            cache_read_input_tokens=total.cache_read_tokens,
+            cache_creation_input_tokens=total.cache_creation_tokens,
+        )
+    except Exception:
+        return None
+    cost = prompt_cost + completion_cost
+    # LiteLLM returns 0.0 for unpriced models rather than raising. Treat
+    # that as "unknown" when usage is non-zero — a real run with any
+    # tokens at all on a known model would produce a positive number.
+    if cost == 0.0:
+        return None
+    return cost
+
+
+def _emit_token_summary(
+    total: UsageStats,
+    *,
+    elapsed_s: float = 0.0,
+    cost_usd: float | None = None,
+) -> None:
+    """One-line session spend summary to stderr (tokens, wall time, $).
+
+    No-op when the provider reported no usage AND no time elapsed (pure-
+    stub tests, fast aborts). Otherwise emit whatever fields are populated:
+    `tokens`, `elapsed`, and `cost` are independent — a run against a
+    local model has tokens + elapsed but no cost; a fast-aborted run has
+    only elapsed. Stderr, not stdout: the CLI already writes the agent's
+    success/failure string to stdout and that's the machine-parseable
+    result.
+    """
+    if not total and elapsed_s <= 0:
         return
-    print(
-        f"tokens: in={total.input_tokens} out={total.output_tokens} "
-        f"cache_read={total.cache_read_tokens} "
-        f"cache_creation={total.cache_creation_tokens}",
-        file=sys.stderr,
-    )
+    parts: list[str] = []
+    if total:
+        parts.append(
+            f"tokens: in={total.input_tokens} out={total.output_tokens} "
+            f"cache_read={total.cache_read_tokens} "
+            f"cache_creation={total.cache_creation_tokens}"
+        )
+    if elapsed_s > 0:
+        parts.append(f"elapsed={elapsed_s:.1f}s")
+    if cost_usd is not None:
+        parts.append(f"cost=${cost_usd:.4f}")
+    print(" ".join(parts), file=sys.stderr)

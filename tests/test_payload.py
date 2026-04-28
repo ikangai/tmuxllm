@@ -237,3 +237,76 @@ async def test_payload_captures_run_in_parallel():
     starts = [i for i, x in enumerate(order) if x.endswith("_start")]
     ends = [i for i, x in enumerate(order) if x.endswith("_end")]
     assert max(starts) < min(ends), f"not interleaved: {order}"
+
+
+# --- bucket_release lifecycle (Task 5 of bucket-as-content-carrier plan) ---
+
+
+async def test_payload_includes_bucket_release_when_state_has_one(tmux_server, pane_id):
+    """When state.last_release is set (bucket just tipped), the payload
+    carries the structured release alongside the snapshot."""
+    from tmuxllm.bucket import BucketRelease, Drip
+
+    t = TmuxClient(socket=tmux_server)
+    state = AgentState()
+    # Inject a release directly to keep the test focused on the payload
+    # plumbing, not the bucket's tipping logic (which has its own tests).
+    state.last_release = BucketRelease(
+        cause="capacity",
+        drips=(
+            Drip(ts=1.0, score=1.5, kind="cmd_change", payload={"to": "ls"}),
+            Drip(ts=2.0, score=2.0, kind="prompt_ready", payload={}),
+        ),
+        total_weight=3.5,
+    )
+
+    payload = await build_rich_payload(
+        tmux=t,
+        pane=pane_id,
+        state=state,
+        action_history=[],
+        goal="x",
+    )
+    assert "bucket_release" in payload
+    assert payload["bucket_release"]["cause"] == "capacity"
+    assert payload["bucket_release"]["total_weight"] == 3.5
+    assert len(payload["bucket_release"]["drips"]) == 2
+    # Drips ride in arrival order — the LLM reads top-to-bottom as a timeline.
+    assert payload["bucket_release"]["drips"][0]["kind"] == "cmd_change"
+    assert payload["bucket_release"]["drips"][1]["kind"] == "prompt_ready"
+
+
+async def test_payload_omits_bucket_release_after_consumption(tmux_server, pane_id):
+    """One-shot lifecycle: building one payload consumes the release;
+    a subsequent build (no new tip in between) sees no bucket_release."""
+    from tmuxllm.bucket import BucketRelease, Drip
+
+    t = TmuxClient(socket=tmux_server)
+    state = AgentState()
+    state.last_release = BucketRelease(
+        cause="capacity",
+        drips=(Drip(ts=0.0, score=2.0, kind="prompt_ready", payload={}),),
+        total_weight=2.0,
+    )
+
+    p1 = await build_rich_payload(tmux=t, pane=pane_id, state=state, action_history=[], goal="x")
+    assert "bucket_release" in p1
+    p2 = await build_rich_payload(tmux=t, pane=pane_id, state=state, action_history=[], goal="x")
+    assert "bucket_release" not in p2
+    # Consumption was visible at the State level too.
+    assert state.last_release is None
+
+
+async def test_payload_omits_bucket_release_when_state_never_tipped(tmux_server, pane_id):
+    """Initial state with no tip yet → field omitted entirely. Avoids
+    sending an empty release that the LLM would have to interpret."""
+    t = TmuxClient(socket=tmux_server)
+    state = AgentState()  # no tip ever
+    payload = await build_rich_payload(
+        tmux=t,
+        pane=pane_id,
+        state=state,
+        action_history=[],
+        goal="x",
+    )
+    assert "bucket_release" not in payload

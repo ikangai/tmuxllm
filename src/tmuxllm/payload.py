@@ -280,6 +280,17 @@ async def build_rich_payload(
     if bloat is not None:
         payload["pane_bloat_warning"] = bloat
 
+    # Bucket-as-content-carrier (`docs/plans/2026-04-28-bucket-as-content-carrier.md`):
+    # consume the most recent BucketRelease and ride it alongside the snapshot.
+    # One-shot — `consume_release` clears `state.last_release` so successive
+    # payloads after one tip don't re-emit the same trajectory. Field is
+    # omitted when there's nothing to ride (very first cycle, or already
+    # consumed). The reasoner reads `bucket_release.drips` top-to-bottom as
+    # the timeline of what happened since the last wake.
+    release = state.consume_release()
+    if release is not None:
+        payload["bucket_release"] = release.to_dict()
+
     # Guard the LiteLLM boundary: the payload must be JSON-serialisable.
     try:
         json.dumps(payload)
