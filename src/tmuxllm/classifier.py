@@ -3,27 +3,23 @@ from dataclasses import dataclass
 
 from .events import Kind, Tier
 
-_HIGH = {
-    Kind.CMD_CHANGE,
-    Kind.PROMPT_READY,
-    Kind.TOOL_STARTED,
-    Kind.MODE_CHANGE,
-    Kind.ALT_SCREEN_CHANGE,
-    Kind.BELL,
-    Kind.PATTERN_MATCH,
-    Kind.SILENCE,
-    Kind.PANE_DEAD,
-}
-
 
 def classify_tier(kind: Kind, payload: dict) -> Tier:
-    if kind in _HIGH:
-        return Tier.HIGH
+    """Classify the event for the bucket-routing path.
+
+    Post-revision (`docs/plans/2026-04-28-bucket-as-content-carrier.md`),
+    the only meaningful return value is NOISE — everything else is "drip
+    into the bucket." The structural `_HIGH` set is gone; per-Kind weight
+    now lives in `bucket.score_change`'s `_KIND_BASELINE` table.
+
+    Tier.LOW is the new default for non-NOISE events; the historical Tier
+    enum is preserved (still used by the Sensor for legacy event payloads)
+    but no longer routes a HIGH-tier bypass at the State level.
+    """
     if kind is Kind.ACTIVITY:
         rate = payload.get("rate_hz", 0)
         if rate > 10:
             return Tier.NOISE
-        return Tier.LOW
     return Tier.LOW
 
 

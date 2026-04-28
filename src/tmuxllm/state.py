@@ -7,16 +7,9 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
-from .bucket import BucketRelease, Drip
+from .bucket import BucketRelease, Drip, score_change
 from .events import Event, Kind, Tier
 from .llm import UsageStats
-
-# Per-kind bucket weights. Phase 0 has one LOW-tier kind (ACTIVITY); future
-# LOW kinds (e.g. pattern_match_soft) can be added here without touching the
-# call site. Kinds missing from this table fall back to 1.0 in push().
-_WEIGHTS: dict[Kind, float] = {
-    Kind.ACTIVITY: 1.0,
-}
 
 
 @dataclass
@@ -146,17 +139,37 @@ class AgentState:
     # looping forever. Never cleared — the pane cannot come back to life.
     pane_dead: bool = False
     bucket: ShishiOdoshiBucket = field(default_factory=ShishiOdoshiBucket)
+    # Last BucketRelease emitted by a tip. One-shot: cleared by
+    # `consume_release()` after the next reasoner cycle reads it. Without
+    # this, the same trajectory would ride in successive payloads after a
+    # single tip — see `docs/plans/2026-04-28-bucket-as-content-carrier.md`.
+    last_release: BucketRelease | None = None
     # Optional observer invoked for every non-NOISE event after it lands in
     # the log. Used by the replay session logger (design §8 known risk #7).
     # Errors from the callback are swallowed — telemetry must never crash
     # the primary observation loop.
     on_push: Callable[[Event], None] | None = None
+    # Optional observer for bucket releases — wired to SessionLogger so the
+    # session JSONL captures `bucket_release` records. Same swallow-errors
+    # contract as on_push.
+    on_release: Callable[[BucketRelease], None] | None = None
     # Running token-spend total across the session. Accumulated by
     # `add_usage` on every decision whose Reasoner reported usage.
     # Initial zero-field instance (not None) so callers sum unconditionally.
     total_usage: UsageStats = field(default_factory=UsageStats)
 
     def push(self, ev: Event) -> None:
+        """Route an event through the bucket.
+
+        All non-NOISE events drip into the bucket weighted by `score_change`.
+        Priority-flagged events force-release the bucket immediately
+        (preserving the time-sensitive bypass for sudo / [y/N] / etc.).
+        Otherwise the bucket decides when to tip — by capacity or watchdog.
+
+        Replaces the historical structural HIGH bypass: the `Tier.HIGH`
+        branch is gone. Per-Kind importance is now expressed numerically
+        in `bucket._KIND_BASELINE` and accumulates rather than triggering.
+        """
         if ev.tier is Tier.NOISE:
             return
         now_mono = time.monotonic()
@@ -166,24 +179,34 @@ class AgentState:
         if self.on_push is not None:
             with contextlib.suppress(Exception):
                 self.on_push(ev)
-        if ev.tier is Tier.HIGH:
-            # Priority signal rides HIGH only — it bypasses settling, which is
-            # meaningless without an epoch bump (the reasoner would fetch a
-            # payload built on unchanged state and get STALE from the
-            # Dispatcher). Tethering to the HIGH branch enforces the invariant.
-            if ev.payload.get("priority"):
-                self.priority.set()
-            if ev.kind is Kind.PANE_DEAD:
-                self.pane_dead = True
-            self._tip(now_mono)
+
+        # Sticky flags first — they must not depend on bucket-tip outcome.
+        if ev.kind is Kind.PANE_DEAD:
+            self.pane_dead = True
+        is_priority = bool(ev.payload.get("priority")) if isinstance(ev.payload, dict) else False
+        if is_priority:
+            self.priority.set()
+
+        score = score_change(ev)
+        drip = Drip(
+            ts=ev.ts,
+            score=score,
+            kind=ev.kind.value,
+            payload=dict(ev.payload) if isinstance(ev.payload, dict) else {},
+        )
+
+        if is_priority or ev.kind is Kind.PANE_DEAD:
+            # Priority bypass — drain accumulated drips plus this one
+            # into a single release. PANE_DEAD also routes here so the
+            # reasoner wakes immediately on pane death (it's a terminal
+            # signal; max_wait would be unacceptable latency).
+            release = self.bucket.force_release(drip, now_mono)
+            self._tip(release)
             return
-        weight = _WEIGHTS.get(ev.kind, 1.0)
-        # Construct a Drip for the bucket — Task 4 will replace the
-        # _WEIGHTS lookup with score_change(ev). For now, the wrapping
-        # keeps bucket-internal state consistent with the new API.
-        drip = Drip(ts=ev.ts, score=weight, kind=ev.kind.value, payload=dict(ev.payload))
-        if self.bucket.drip(drip, now_mono) is not None:
-            self._tip(now_mono)
+
+        release = self.bucket.drip(drip, now_mono)
+        if release is not None:
+            self._tip(release)
 
     def tick(self, now_mono: float | None = None) -> bool:
         """Advance the bucket watchdog from the pipeline scan loop.
@@ -192,18 +215,37 @@ class AgentState:
         the max-wait watchdog fires without a new drip).
         """
         mono = time.monotonic() if now_mono is None else now_mono
-        if self.bucket.poll(mono) is not None:
-            self._tip(mono)
+        release = self.bucket.poll(mono)
+        if release is not None:
+            self._tip(release)
             return True
         return False
 
-    def _tip(self, now_mono: float) -> None:
-        # A HIGH-tier path may have bypassed bucket.drip but pending LOW weight
-        # could still be sitting in the bucket. Drain it so a later watchdog
-        # doesn't produce a redundant second wake for the same reasoning cycle.
-        self.bucket._drain(now_mono)
+    def _tip(self, release: BucketRelease) -> None:
+        """Record the release, bump epoch, signal interrupt.
+
+        `last_release` is the one-shot field consumed by the next payload
+        builder via `consume_release()`. Successive tips overwrite each
+        other's release if not consumed in between (asyncio is single-
+        threaded, so there's no race; documented behaviour for the rare
+        case of two tips in the same scheduling window).
+        """
+        self.last_release = release
         self.epoch += 1
         self.interrupt.set()
+        if self.on_release is not None:
+            with contextlib.suppress(Exception):
+                self.on_release(release)
+
+    def consume_release(self) -> BucketRelease | None:
+        """Return the last release and clear it.
+
+        One-shot: a release rides in exactly one payload. Subsequent
+        cycles before the next tip get None — the trajectory is read,
+        not re-read.
+        """
+        release, self.last_release = self.last_release, None
+        return release
 
     def add_usage(self, usage: UsageStats | None) -> None:
         """Fold a per-decision usage sample into the session total.

@@ -5,6 +5,7 @@ The pane's pipe-pane byte log captures what the *pane* did. It can't answer
 dispatch results never hit the pane. The SessionLogger writes a JSONL
 companion log so post-hoc analysis and replay are possible.
 """
+
 from __future__ import annotations
 
 import json
@@ -83,8 +84,10 @@ def test_session_logger_decision_record_includes_usage(tmp_path):
         tool_call=ToolCall(name="observe", args={}),
         reasoning_epoch=7,
         usage=UsageStats(
-            input_tokens=100, output_tokens=50,
-            cache_read_tokens=40, cache_creation_tokens=10,
+            input_tokens=100,
+            output_tokens=50,
+            cache_read_tokens=40,
+            cache_creation_tokens=10,
         ),
     )
     logger.log_decision(decision)
@@ -100,6 +103,67 @@ def test_session_logger_decision_record_includes_usage(tmp_path):
     }
 
 
+def test_session_logger_writes_llm_call_record(tmp_path):
+    """Every LLM round-trip (Reasoner stream, Compactor summariser) is
+    persisted as an `llm_call` JSONL record. Keys are the public surface
+    of LLMCallRecord.to_dict(); downstream cost/replay tooling depends
+    on the exact schema."""
+    from tmuxllm.llm import LLMCallRecord, UsageStats
+
+    log = tmp_path / "session.jsonl"
+    logger = SessionLogger(path=log)
+    record = LLMCallRecord(
+        ts=1234567890.0,
+        component="reasoner",
+        model="anthropic/claude-opus-4-7",
+        elapsed_s=2.5,
+        usage=UsageStats(input_tokens=100, output_tokens=20, cache_read_tokens=80),
+        ok=True,
+    )
+    logger.log_llm_call(record)
+    logger.close()
+
+    rec = _read_records(log)[0]
+    assert rec["type"] == "llm_call"
+    assert rec["data"]["component"] == "reasoner"
+    assert rec["data"]["model"] == "anthropic/claude-opus-4-7"
+    assert rec["data"]["elapsed_s"] == 2.5
+    assert rec["data"]["ok"] is True
+    assert rec["data"]["usage"] == {
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "cache_read_tokens": 80,
+        "cache_creation_tokens": 0,
+    }
+    # error key omitted on success — analyses can branch on its presence.
+    assert "error" not in rec["data"]
+
+
+def test_session_logger_llm_call_record_includes_error_on_failure(tmp_path):
+    """Failed calls carry `ok=False` AND an `error` field with the
+    exception message. The trace must show what was attempted, not just
+    what succeeded."""
+    from tmuxllm.llm import LLMCallRecord, UsageStats
+
+    log = tmp_path / "session.jsonl"
+    logger = SessionLogger(path=log)
+    record = LLMCallRecord(
+        ts=0.0,
+        component="compactor",
+        model="anthropic/claude-haiku-4-5",
+        elapsed_s=0.1,
+        usage=UsageStats(),
+        ok=False,
+        error="RuntimeError: 429 rate limited",
+    )
+    logger.log_llm_call(record)
+    logger.close()
+
+    rec = _read_records(log)[0]
+    assert rec["data"]["ok"] is False
+    assert rec["data"]["error"] == "RuntimeError: 429 rate limited"
+
+
 def test_session_logger_decision_without_usage_omits_key(tmp_path):
     """If a decision has no usage (provider didn't report), the field is
     omitted rather than zero-filled — "no data" ≠ "zero tokens". Keeps the
@@ -107,7 +171,8 @@ def test_session_logger_decision_without_usage_omits_key(tmp_path):
     log = tmp_path / "session.jsonl"
     logger = SessionLogger(path=log)
     decision = Decision(
-        tool_call=ToolCall(name="observe", args={}), reasoning_epoch=0,
+        tool_call=ToolCall(name="observe", args={}),
+        reasoning_epoch=0,
     )
     logger.log_decision(decision)
     logger.close()
@@ -132,6 +197,7 @@ def test_session_logger_swallows_write_errors(tmp_path, monkeypatch):
     unwritable mid-run (disk full, permissions), log calls must no-op."""
     log = tmp_path / "session.jsonl"
     logger = SessionLogger(path=log)
+
     # Force a write failure.
     def boom(_line: str) -> None:
         raise OSError("disk full")
@@ -169,9 +235,7 @@ def test_session_logger_disabled_path_is_noop(tmp_path):
     """A `None` path creates a disabled logger — all methods no-op, no file."""
     logger = SessionLogger(path=None)
     logger.log_event(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
-    logger.log_decision(
-        Decision(tool_call=ToolCall(name="observe", args={}), reasoning_epoch=0)
-    )
+    logger.log_decision(Decision(tool_call=ToolCall(name="observe", args={}), reasoning_epoch=0))
     logger.log_dispatch(
         Decision(tool_call=ToolCall(name="observe", args={}), reasoning_epoch=0),
         result="executed",
@@ -247,13 +311,21 @@ def test_state_on_push_skips_noise_events():
 
 
 def test_state_on_push_errors_do_not_crash_push():
-    """A misbehaving replay logger must not break the primary event loop."""
-    from tmuxllm.state import AgentState
+    """A misbehaving replay logger must not break the primary event loop.
+
+    Uses a small-capacity bucket so a single PROMPT_READY tips it (under
+    the bucket-as-content-carrier design, default capacity=10 means a
+    single event of weight 2.0 doesn't tip; tests that need "single push
+    advances epoch" semantics carry their own bucket fixture)."""
+    from tmuxllm.state import AgentState, ShishiOdoshiBucket
 
     def boom(_ev):
         raise RuntimeError("telemetry crash")
 
-    state = AgentState(on_push=boom)
+    state = AgentState(
+        bucket=ShishiOdoshiBucket(capacity=0.5, leak_rate=0.0),
+        on_push=boom,
+    )
     # Should not raise.
     state.push(Event(ts=0, tier=Tier.HIGH, kind=Kind.PROMPT_READY, payload={}))
     # Primary bookkeeping still happens.
@@ -322,7 +394,10 @@ async def test_run_agent_writes_session_log(short_tmp, tmux_server, pane_id, mon
 
 @pytest.mark.tmux
 async def test_run_agent_session_log_enabled_false_disables_logging(
-    short_tmp, tmux_server, pane_id, monkeypatch,
+    short_tmp,
+    tmux_server,
+    pane_id,
+    monkeypatch,
 ):
     """AgentConfig.session_log_enabled=False must disable the log entirely —
     matches the --no-session-log CLI flag. Cleaner than a magic-path
@@ -363,7 +438,10 @@ async def test_run_agent_session_log_enabled_false_disables_logging(
 
 @pytest.mark.tmux
 async def test_run_agent_default_log_path_respects_xdg_state_home(
-    short_tmp, tmux_server, pane_id, monkeypatch,
+    short_tmp,
+    tmux_server,
+    pane_id,
+    monkeypatch,
 ):
     """XDG_STATE_HOME must override the default log location. Session logs
     aren't cache data — they contain secrets — so they belong in state,

@@ -44,25 +44,43 @@ def test_post_flood_activity_is_classified_as_noise():
 
 
 def test_moderate_rate_activity_still_drips_into_bucket():
-    """Sub-10Hz activity must continue to reach the bucket as LOW.
+    """Sub-10Hz activity must continue to reach the bucket.
 
-    Five ACTIVITY events into capacity=5 must tip the bucket exactly once.
+    Each ACTIVITY scores 0.1 (kind_baseline). The rate tracker classifies
+    the 11th burst-event as NOISE (rate_hz>10) so we max out at 10 drips
+    before NOISE kicks in. Use capacity=0.5 (5 drips' worth) so the burst
+    comfortably crosses the threshold; FP-summing 0.1 ten times lands at
+    0.9999999999999999 — just under 1.0 — so don't pin the capacity at
+    that boundary.
     """
-    r = _make_runner()
-    for _ in range(5):
+    r = PipelineRunner(
+        tmux=TmuxClient(socket="unused"),
+        pane="%0",
+        state=AgentState(bucket=ShishiOdoshiBucket(capacity=0.5, leak_rate=0.0)),
+        socket_path="/tmp/unused.sock",
+    )
+    for _ in range(20):
         r._ingest_hook((Kind.ACTIVITY, "%0"))
-    # 5 events within microseconds computes rate_hz=1..5 — all under the
-    # 10 Hz NOISE threshold, all LOW, bucket tips exactly once at the 5th.
-    assert r.state.epoch == 1
+    # First 10 drip (rate_hz 1..10 — all LOW); rest classify as NOISE.
+    # 5 drips' worth (0.5 weight) tips, then 5 more tip again → epoch=2.
+    assert r.state.epoch == 2
 
 
-def test_silence_and_bell_unaffected_by_rate_tracking():
-    """Non-ACTIVITY hook kinds must still wake the reasoner (HIGH tier)."""
+def test_silence_and_bell_drip_into_bucket_per_kind_baseline():
+    """SILENCE (baseline 0.5) and BELL (baseline 2.0) drip into the bucket
+    rather than instantly tipping. With capacity=5, neither tips alone;
+    accumulating both with a few more events does.
+
+    Replaces `test_silence_and_bell_unaffected_by_rate_tracking` from the
+    structural-HIGH era when these kinds bypassed the bucket entirely."""
     r = _make_runner()
+    r._ingest_hook((Kind.SILENCE, "%0"))  # +0.5 → 0.5
+    r._ingest_hook((Kind.BELL, "%0"))  # +2.0 → 2.5
+    assert r.state.epoch == 0  # below capacity 5
+    # One more BELL + a SILENCE pushes total over: 2.5 + 2.0 + 0.5 = 5.0 → tips.
+    r._ingest_hook((Kind.BELL, "%0"))
     r._ingest_hook((Kind.SILENCE, "%0"))
     assert r.state.epoch == 1
-    r._ingest_hook((Kind.BELL, "%0"))
-    assert r.state.epoch == 2
 
 
 def test_rate_tracker_scoped_per_pane():

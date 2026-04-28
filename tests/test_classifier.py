@@ -1,44 +1,39 @@
 from tmuxllm.classifier import classify_tier
 from tmuxllm.events import Kind, Tier
 
-
-def test_prompt_ready_is_high():
-    assert classify_tier(Kind.PROMPT_READY, {}) is Tier.HIGH
-
-
-def test_silence_is_high():
-    assert classify_tier(Kind.SILENCE, {}) is Tier.HIGH
+# Post-revision (`docs/plans/2026-04-28-bucket-as-content-carrier.md`):
+# the classifier no longer routes a structural HIGH bypass. Per-Kind
+# importance lives in `bucket.score_change`'s _KIND_BASELINE table; the
+# classifier's only remaining job is the NOISE filter on high-rate
+# ACTIVITY. Tests below pin that residual contract.
 
 
-def test_pattern_match_is_high():
-    assert classify_tier(Kind.PATTERN_MATCH, {}) is Tier.HIGH
-
-
-def test_cmd_change_is_high():
-    assert classify_tier(Kind.CMD_CHANGE, {}) is Tier.HIGH
-
-
-def test_tool_started_is_high():
-    assert classify_tier(Kind.TOOL_STARTED, {}) is Tier.HIGH
-
-
-def test_mode_change_is_high():
-    assert classify_tier(Kind.MODE_CHANGE, {}) is Tier.HIGH
-
-
-def test_bell_is_high():
-    assert classify_tier(Kind.BELL, {}) is Tier.HIGH
-
-
-def test_pane_dead_is_high():
-    assert classify_tier(Kind.PANE_DEAD, {}) is Tier.HIGH
+def test_classify_tier_no_longer_returns_high():
+    """No Kind classifies as HIGH anymore — the bypass is gone. Sanity:
+    a representative spread of kinds all return non-HIGH."""
+    for kind in (
+        Kind.PROMPT_READY,
+        Kind.CMD_CHANGE,
+        Kind.TOOL_STARTED,
+        Kind.PATTERN_MATCH,
+        Kind.PANE_DEAD,
+        Kind.ALT_SCREEN_CHANGE,
+        Kind.BELL,
+        Kind.MODE_CHANGE,
+        Kind.SILENCE,
+    ):
+        assert classify_tier(kind, {}) is not Tier.HIGH, kind
 
 
 def test_activity_default_is_low():
+    """Sub-noise ACTIVITY is still LOW (the historical default — drips
+    into the bucket like every other non-NOISE event)."""
     assert classify_tier(Kind.ACTIVITY, {"rate_hz": 5}) is Tier.LOW
 
 
 def test_activity_high_rate_is_noise():
+    """The one remaining classifier rule: rate_hz > 10 → NOISE → dropped
+    in `AgentState.push` before the event ever reaches the bucket."""
     assert classify_tier(Kind.ACTIVITY, {"rate_hz": 20}) is Tier.NOISE
 
 
@@ -46,12 +41,12 @@ def test_activity_no_rate_is_low():
     assert classify_tier(Kind.ACTIVITY, {}) is Tier.LOW
 
 
-def test_alt_screen_change_is_high():
-    """Entering/exiting a TUI is a semantically important event — HIGH so it
-    bumps the epoch immediately and the reasoner can observe the transition.
-    (The in-TUI ACTIVITY drips are NOT filtered — the bucket's leak rate and
-    max_wait watchdog decide what amounts to 'something' over time.)"""
-    assert classify_tier(Kind.ALT_SCREEN_CHANGE, {}) is Tier.HIGH
+def test_classify_tier_returns_low_for_non_activity_non_noise():
+    """Every other Kind (CMD_CHANGE, PROMPT_READY, etc.) classifies as
+    LOW. The Tier is no longer load-bearing for the wake decision; the
+    bucket's score_change does that work via _KIND_BASELINE."""
+    for kind in (Kind.CMD_CHANGE, Kind.PROMPT_READY, Kind.PATTERN_MATCH):
+        assert classify_tier(kind, {}) is Tier.LOW
 
 
 def test_matcher_finds_password_prompt():

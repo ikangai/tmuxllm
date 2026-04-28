@@ -4,7 +4,7 @@ import pytest
 
 from tmuxllm.installer import install_pane_hooks
 from tmuxllm.pipeline import PipelineRunner
-from tmuxllm.state import AgentState
+from tmuxllm.state import AgentState, ShishiOdoshiBucket
 from tmuxllm.tmux import TmuxClient
 
 pytestmark = pytest.mark.tmux
@@ -15,7 +15,10 @@ async def test_pipeline_observes_real_cmd(short_tmp, tmux_server, pane_id):
     sock_path = short_tmp / "agent.sock"
     await install_pane_hooks(t, pane_id, socket_path=str(sock_path))
 
-    state = AgentState()
+    # Small bucket so a single sleep-1 command's events (CMD_CHANGE,
+    # TOOL_STARTED, PROMPT_READY) tip on accumulation. Default capacity
+    # (10) needs ~2 commands' worth of events; this test runs only one.
+    state = AgentState(bucket=ShishiOdoshiBucket(capacity=2.0, leak_rate=0.0, max_wait_s=1e9))
     runner = PipelineRunner(t, pane_id, state, socket_path=str(sock_path))
 
     task = asyncio.create_task(runner.run())
@@ -26,7 +29,7 @@ async def test_pipeline_observes_real_cmd(short_tmp, tmux_server, pane_id):
     await t.send_keys(pane_id, "sleep 1")
     await t.send_enter(pane_id)
 
-    # Poll for at least one HIGH-tier event to push epoch > 0.
+    # Poll for the bucket to tip (epoch > 0).
     deadline = asyncio.get_running_loop().time() + 3.0
     while asyncio.get_running_loop().time() < deadline:  # noqa: ASYNC110
         if state.epoch > 0:
