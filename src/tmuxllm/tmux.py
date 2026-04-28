@@ -189,8 +189,39 @@ class TmuxClient:
         return (await self._run("display-message", "-p", "-t", pane, "#{pane_tty}")).strip()
 
     async def send_keys(self, pane: str, text: str) -> None:
+        """Type `text` literally into the pane.
+
+        Multi-line text is delivered line-by-line with Enter between
+        lines. There's a substrate bug — reproduced deterministically
+        in tests/test_tmux.py — where `tmux send-keys -l` with a long
+        multi-line argument duplicates chunks of the body in the pty
+        write loop. The yt-soak's corrupted summary.md and the
+        spawn-archetype's corrupted persona.md both came from this:
+        the LLM types a heredoc body via send-keys, the body arrives
+        with mid-document fragments repeated 7-9 times, the file on
+        disk reflects what bash received.
+
+        Splitting on newlines at our layer bypasses tmux's buggy
+        multi-line path entirely. Each line goes through send-keys -l
+        as its own argv (with `--` so leading-dash content doesn't
+        parse as a flag), separated by an Enter keypress.
+
+        For single-line text this is a single tmux call — no behaviour
+        change for the common case.
+        """
         await self.ensure_pane_log(pane)
-        await self._run("send-keys", "-l", "-t", pane, text)
+        if "\n" not in text:
+            # Use `--` so text starting with `-` doesn't parse as a flag.
+            await self._run("send-keys", "-l", "-t", pane, "--", text)
+            return
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            if line:
+                await self._run("send-keys", "-l", "-t", pane, "--", line)
+            if i < len(lines) - 1:
+                # Enter between lines — bash sees each line of a heredoc
+                # body arrive as it would from a real keyboard.
+                await self._run("send-keys", "-t", pane, "Enter")
 
     async def send_enter(self, pane: str) -> None:
         await self.ensure_pane_log(pane)

@@ -45,6 +45,89 @@ async def test_send_keys_literal(tmux_server, pane_id):
     await _poll_until(saw_hello, timeout=2.0)
 
 
+async def test_send_keys_text_starting_with_dash_is_not_parsed_as_flag(
+    tmux_server,
+    pane_id,
+    tmp_path,
+):
+    """`tmux send-keys -l -t pane TEXT` was treating leading-dash TEXT
+    as a flag (`tmux: invalid flag`). The fix passes `--` before TEXT.
+    Regression: any heredoc body line starting with `-` (markdown
+    bullets, diff lines, etc.) used to crash silently."""
+    out_file = tmp_path / "dash.out"
+    t = TmuxClient(socket=tmux_server)
+    # Open a heredoc whose first body line starts with `-`.
+    await t.send_keys(pane_id, f"cat > {out_file} <<'EOF'\n- bullet\nEOF")
+    await t.send_enter(pane_id)
+
+    async def file_appeared():
+        return out_file.is_file() and out_file.read_text().strip() == "- bullet"
+
+    await _poll_until(file_appeared, timeout=2.0)
+
+
+async def test_send_keys_long_multiline_heredoc_body_is_not_corrupted(
+    tmux_server,
+    pane_id,
+    tmp_path,
+):
+    """Phase 5 soak finding: tmux send-keys -l with a long multi-line
+    arg duplicates chunks of the body in the pty write loop. The yt-
+    soak's summary.md and spawn-archetype's persona.md were both bitten.
+    TmuxClient.send_keys works around this by splitting on newlines.
+
+    This test reproduces the exact failure shape and asserts the file
+    on disk is byte-identical to what was sent. Without the fix, the
+    body would have a chunk like '- For surfacing findings,' repeated
+    9 times near the middle.
+    """
+    body = (
+        "You are the user's code-review agent. Repo: /Users/x. Style: pragmatic.\n"
+        "\n"
+        "Capabilities:\n"
+        "- List PRs: `gh pr list --repo /Users/x`\n"
+        "- Read a diff: `gh pr diff <NUMBER>` or `git diff <BASE>...<HEAD>`\n"
+        "- Read a file at a specific revision: `git show <REV>:<PATH>`\n"
+        "- Search the repo: `rg <PATTERN> /Users/x`\n"
+        "- Test-run (read-only): observe but do not modify the repo\n"
+        "\n"
+        "Constraints:\n"
+        "- Do not push, merge, or change git state. Read-only review.\n"
+        "- Do not approve / request-changes via gh — surface findings\n"
+        "\n"
+        "Pane discipline (load-bearing):\n"
+        "- Do not `cat` diffs >200 lines or files >100 lines into the pane.\n"
+        "  Use `head -100`, `git diff --stat`, or scope to the function /\n"
+        "  module under review. Save full diffs to /tmp/<agent>/diff.patch if\n"
+        "  needed for cross-referencing.\n"
+        "- For surfacing findings, write a structured note to /tmp/<agent>/\n"
+        "  review-<pr-number>.md and refer to it by path in your `done()`\n"
+        "  summary, rather than dumping the review text in the pane.\n"
+        "\n"
+        "When the user asks for review of a specific PR / branch / commit,\n"
+        "fetch the diff, identify N issues bounded to <STYLE>, write the\n"
+        "review file, summarise in `done()`."
+    )
+    out_file = tmp_path / "long.md"
+    t = TmuxClient(socket=tmux_server)
+    await t.send_keys(pane_id, f"cat > {out_file} <<'PAYLOAD_EOF'\n{body}\nPAYLOAD_EOF")
+    await t.send_enter(pane_id)
+
+    async def file_matches():
+        if not out_file.is_file():
+            return False
+        return out_file.read_text() == body + "\n"
+
+    await _poll_until(file_matches, timeout=5.0)
+    actual = out_file.read_text()
+    # Diagnostic: if the pre-fix bug were back, "- For surfacing findings,"
+    # would appear repeated. Assert it appears exactly once.
+    assert actual.count("- For surfacing findings,") == 1, (
+        f"chunk appears {actual.count('- For surfacing findings,')} times — "
+        f"send-keys-multiline corruption regression"
+    )
+
+
 async def test_run_raises_tmux_error_on_failure(tmux_server):
     t = TmuxClient(socket=tmux_server)
     with pytest.raises(TmuxError) as ei:
