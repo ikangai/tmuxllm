@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
+from .bucket import BucketRelease, Drip
 from .events import Event, Kind, Tier
 from .llm import UsageStats
 
@@ -20,52 +21,94 @@ _WEIGHTS: dict[Kind, float] = {
 
 @dataclass
 class ShishiOdoshiBucket:
-    """Leaky bucket with a max-wait watchdog; see design doc §5 decision 11.
+    """Leaky bucket with a max-wait watchdog; see design doc §5 decision 11
+    and `docs/plans/2026-04-28-bucket-as-content-carrier.md` (revision 2).
 
-    Drip weight into the bucket; it tips (returns True) when level reaches
-    capacity, or when any weight has been present continuously for max_wait_s.
-    Level decays at leak_rate units/second, so sustained low-rate drips
-    below the leak don't tip.
+    Accepts Drips (each carrying a score, kind, payload). The bucket
+    tracks both an aggregate `_level` (the gauge) and the list of Drips
+    that produced it. On tip, all accumulated Drips ride out as a
+    `BucketRelease` — that's the "carry content, not just signal" change
+    that distinguishes this revision from the original bucket.
+
+    Tipping conditions (all return a `BucketRelease`; `None` otherwise):
+      - level reaches `capacity` → cause="capacity"
+      - level held non-zero for `max_wait_s` → cause="max_wait"
+      - `force_release` called externally → cause="priority"
+
+    Level decays at `leak_rate` units/second, so sustained low-rate drips
+    below the leak don't tip. When level decays back to zero, the drip
+    list also clears — drips from a long-past accumulation period don't
+    pile up forever.
     """
 
     capacity: float = 10.0
     leak_rate: float = 1.0
     max_wait_s: float = 30.0
     _level: float = 0.0
+    _drips: list[Drip] = field(default_factory=list)
     _first_nonempty_mono: float | None = None
     _last_leak_mono: float | None = None
 
-    def drip(self, weight: float, now_mono: float) -> bool:
+    def drip(self, drip: Drip, now_mono: float) -> BucketRelease | None:
+        """Add a Drip; return BucketRelease iff this drip tipped the bucket."""
         self._leak_to(now_mono)
         was_empty = self._level <= 0.0
-        self._level += weight
+        self._level += drip.score
+        self._drips.append(drip)
         if was_empty and self._level > 0.0:
             self._first_nonempty_mono = now_mono
         return self._check_tip(now_mono)
 
-    def poll(self, now_mono: float) -> bool:
+    def poll(self, now_mono: float) -> BucketRelease | None:
+        """Watchdog tick. Returns BucketRelease iff max_wait fired with
+        non-empty contents."""
         self._leak_to(now_mono)
         return self._check_tip(now_mono)
 
-    def drain(self, now_mono: float) -> None:
-        """Dump accumulated level to zero. Called on every tip (internal) and
-        on HIGH-tier instant tips (external — see AgentState._tip)."""
-        self._level = 0.0
-        self._first_nonempty_mono = None
-        self._last_leak_mono = now_mono
+    def force_release(self, drip: Drip, now_mono: float) -> BucketRelease:
+        """Drain accumulated drips PLUS this triggering drip into one
+        release with cause='priority'. Used by the priority-bypass path
+        for time-sensitive events (sudo password prompt etc.).
 
-    def _check_tip(self, now_mono: float) -> bool:
+        Returns a release unconditionally — priority always tips.
+        """
+        self._leak_to(now_mono)
+        self._drips.append(drip)
+        self._level += drip.score
+        release = BucketRelease(
+            cause="priority",
+            drips=tuple(self._drips),
+            total_weight=sum(d.score for d in self._drips),
+        )
+        self._drain(now_mono)
+        return release
+
+    def _check_tip(self, now_mono: float) -> BucketRelease | None:
+        cause: str | None = None
         if self._level >= self.capacity:
-            self.drain(now_mono)
-            return True
-        if (
+            cause = "capacity"
+        elif (
             self._level > 0.0
             and self._first_nonempty_mono is not None
             and (now_mono - self._first_nonempty_mono) >= self.max_wait_s
         ):
-            self.drain(now_mono)
-            return True
-        return False
+            cause = "max_wait"
+        if cause is None:
+            return None
+        release = BucketRelease(
+            cause=cause,  # type: ignore[arg-type]
+            drips=tuple(self._drips),
+            total_weight=sum(d.score for d in self._drips),
+        )
+        self._drain(now_mono)
+        return release
+
+    def _drain(self, now_mono: float) -> None:
+        """Reset level + drip list + watermarks. Called after every tip."""
+        self._level = 0.0
+        self._drips.clear()
+        self._first_nonempty_mono = None
+        self._last_leak_mono = now_mono
 
     def _leak_to(self, now_mono: float) -> None:
         if self._last_leak_mono is None:
@@ -75,7 +118,10 @@ class ShishiOdoshiBucket:
         if dt > 0 and self._level > 0:
             self._level = max(0.0, self._level - self.leak_rate * dt)
             if self._level <= 0.0:
+                # Drips from a fully-leaked accumulation period are no
+                # longer relevant — the next drip starts a fresh period.
                 self._first_nonempty_mono = None
+                self._drips.clear()
         self._last_leak_mono = now_mono
 
 
@@ -132,7 +178,11 @@ class AgentState:
             self._tip(now_mono)
             return
         weight = _WEIGHTS.get(ev.kind, 1.0)
-        if self.bucket.drip(weight, now_mono):
+        # Construct a Drip for the bucket — Task 4 will replace the
+        # _WEIGHTS lookup with score_change(ev). For now, the wrapping
+        # keeps bucket-internal state consistent with the new API.
+        drip = Drip(ts=ev.ts, score=weight, kind=ev.kind.value, payload=dict(ev.payload))
+        if self.bucket.drip(drip, now_mono) is not None:
             self._tip(now_mono)
 
     def tick(self, now_mono: float | None = None) -> bool:
@@ -142,7 +192,7 @@ class AgentState:
         the max-wait watchdog fires without a new drip).
         """
         mono = time.monotonic() if now_mono is None else now_mono
-        if self.bucket.poll(mono):
+        if self.bucket.poll(mono) is not None:
             self._tip(mono)
             return True
         return False
@@ -151,7 +201,7 @@ class AgentState:
         # A HIGH-tier path may have bypassed bucket.drip but pending LOW weight
         # could still be sitting in the bucket. Drain it so a later watchdog
         # doesn't produce a redundant second wake for the same reasoning cycle.
-        self.bucket.drain(now_mono)
+        self.bucket._drain(now_mono)
         self.epoch += 1
         self.interrupt.set()
 
