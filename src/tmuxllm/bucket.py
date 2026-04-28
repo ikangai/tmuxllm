@@ -8,9 +8,15 @@ with epoch/interrupt semantics; this module holds the data shapes it carries.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+from .events import Kind
+
+if TYPE_CHECKING:
+    from .events import Event
 
 
 @dataclass(frozen=True)
@@ -78,3 +84,77 @@ class BucketRelease:
             ],
             "total_weight": self.total_weight,
         }
+
+
+# Per-Kind baseline weights. Replaces the hardcoded `_HIGH` set in the
+# Classifier — every event now drips into the bucket with a baseline
+# proportional to its informational importance, and the bucket decides
+# when those baselines tip.
+#
+# Capacity stays at 10.0 (default ShishiOdoshiBucket), so the math is:
+# a typical fast `ls` emits 4 events
+#   CMD_CHANGE (shell→cmd) + TOOL_STARTED + PROMPT_READY + CMD_CHANGE (cmd→shell)
+#   1.5 + 0.5 + 2.0 + 1.5 = 5.5
+# → does not tip on its own; two consecutive `ls`es accumulate to 11 → tips.
+# Numbers are starting values; tuning protocol in the plan's appendix.
+_KIND_BASELINE: dict[Kind, float] = {
+    Kind.ACTIVITY: 0.1,
+    Kind.SILENCE: 0.5,
+    Kind.BELL: 2.0,
+    Kind.CMD_CHANGE: 1.5,
+    Kind.PROMPT_READY: 2.0,
+    Kind.TOOL_STARTED: 0.5,
+    Kind.MODE_CHANGE: 1.0,
+    Kind.ALT_SCREEN_CHANGE: 5.0,
+    Kind.PATTERN_MATCH: 3.0,
+    # PANE_DEAD intentionally absent — handled via the priority path,
+    # never via routine baseline accumulation.
+}
+
+# Boost applied when an event's payload carries `priority=True`. Sized
+# so that a single priority-flagged pattern hit (sudo password prompt)
+# scores high enough on its own to tip a fresh capacity-10 bucket —
+# preserving the time-sensitive bypass that existed pre-revision.
+_PRIORITY_BOOST: float = 10.0
+
+# Default baseline for a Kind missing from _KIND_BASELINE. A new Kind
+# added to events.py won't crash the loop; it scores 1.0 until the
+# table catches up.
+_DEFAULT_KIND_BASELINE: float = 1.0
+
+
+def _priority_boost(payload: Any) -> float:
+    """Return the priority boost iff payload['priority'] is truthy.
+
+    Defensive against malformed payloads — telemetry must never crash
+    the loop. Non-dict payloads (which shouldn't reach here in practice)
+    return 0.0.
+    """
+    boost = 0.0
+    with contextlib.suppress(Exception):
+        if payload.get("priority"):
+            boost = _PRIORITY_BOOST
+    return boost
+
+
+def score_change(event: Event) -> float:
+    """Weighted importance of this event for bucket accumulation.
+
+    Two additive channels in v1:
+
+      - **kind_baseline**: per-Kind constant from `_KIND_BASELINE`. This
+        replaces the structural HIGH/LOW classification — every event
+        now contributes a weight, no implicit bypass.
+      - **priority_boost**: payload-driven (sudo, [y/N]). High enough on
+        its own to tip a freshly drained bucket, preserving the existing
+        priority semantics.
+
+    A future revision adds a third channel — `content_weight`, the
+    line-shape diff between consecutive pane snapshots. That requires
+    snapshot threading from Sensor to State; deferred to a separate plan.
+
+    Pure function: same input → same output. No I/O, no globals beyond
+    the kind-baseline table (which is module-level constant data).
+    """
+    baseline = _KIND_BASELINE.get(event.kind, _DEFAULT_KIND_BASELINE)
+    return baseline + _priority_boost(event.payload)
