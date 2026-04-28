@@ -57,9 +57,12 @@ class BucketRelease:
       - "capacity" — accumulated weight reached the bucket's capacity
       - "max_wait" — the watchdog fired with non-empty content
       - "priority" — a priority-bypass event forced an immediate drain
+      - "bootstrap" — cold-start synthetic release emitted by the agent
+        before reason_loop starts, so the first wait_for_release call
+        isn't deadlocked. Empty drips, zero total_weight.
     """
 
-    cause: Literal["capacity", "max_wait", "priority"]
+    cause: Literal["capacity", "max_wait", "priority", "bootstrap"]
     drips: tuple[Drip, ...]
     total_weight: float
 

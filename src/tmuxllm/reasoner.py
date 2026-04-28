@@ -4,12 +4,13 @@ import asyncio
 import contextlib
 import inspect
 import json
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import ClassVar
 
-from .gates import wait_for_settling
-from .llm import LLMStream, ToolCall, UsageStats
+from .gates import wait_for_release
+from .llm import LLMCallRecord, LLMCallSink, LLMStream, ToolCall, UsageStats
 from .state import AgentState
 from .tools import TOOL_SCHEMAS
 
@@ -55,6 +56,17 @@ class Reasoner:
     # non-deterministically through OpenRouter — the combination is
     # unsupported (see README §Providers).
     prompt_caching: bool = False
+    # Per-LLM-call telemetry sink. When set, every streaming round-trip
+    # emits an LLMCallRecord with timing + usage so callers can attribute
+    # spend by component (reasoner vs. compactor) and identify candidates
+    # for cheaper-model swaps. None → no telemetry, zero overhead.
+    on_llm_call: LLMCallSink | None = None
+    # Model identifier for the LLMCallRecord. Plumbed explicitly because
+    # LLMStream is a Protocol — implementations (LiteLLMClient, ClaudeCLI
+    # Client) carry a `.model` attribute but the Protocol can't promise it.
+    # Empty string → no model attribution in trace records (acceptable
+    # default; tests that don't care can leave it).
+    model: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.llm, LLMStream):
@@ -62,9 +74,7 @@ class Reasoner:
                 f"llm must implement the LLMStream protocol, got {type(self.llm).__name__}"
             )
         if self.max_parser_retries < 0:
-            raise ValueError(
-                f"max_parser_retries must be >= 0, got {self.max_parser_retries}"
-            )
+            raise ValueError(f"max_parser_retries must be >= 0, got {self.max_parser_retries}")
 
     def _resolve_tool(self, chunk: dict, current: ToolCall | None) -> ToolCall | None:
         """Pull a ToolCall out of a chunk, or keep the current one."""
@@ -187,7 +197,8 @@ class Reasoner:
         ]
 
     async def _consume_stream(
-        self, messages: list[dict],
+        self,
+        messages: list[dict],
     ) -> tuple[ToolCall | None, UsageStats | None]:
         """Run one LLM streaming call and return (ToolCall, usage).
 
@@ -195,19 +206,62 @@ class Reasoner:
         and Anthropic both emit it once at the tail; taking the last value
         avoids double-counting if any provider ever streams deltas). None
         when the provider didn't report usage.
+
+        Emits an `LLMCallRecord` to `self.on_llm_call` (when set) once the
+        stream terminates — both on success and on exception. Telemetry
+        must never crash the loop, so the sink is invoked under
+        `contextlib.suppress(Exception)`.
         """
         tool_call: ToolCall | None = None
         usage: UsageStats | None = None
-        async for chunk in self.llm.stream(messages=messages, tools=TOOL_SCHEMAS):
-            if chunk.get("type") == "usage":
-                usage = chunk["usage"]
-                continue
-            tool_call = self._resolve_tool(chunk, tool_call)
+        ts = time.time()
+        t0 = time.monotonic()
+        ok = True
+        error: str | None = None
+        try:
+            async for chunk in self.llm.stream(messages=messages, tools=TOOL_SCHEMAS):
+                if chunk.get("type") == "usage":
+                    usage = chunk["usage"]
+                    continue
+                tool_call = self._resolve_tool(chunk, tool_call)
+        except BaseException as e:
+            ok = False
+            error = f"{type(e).__name__}: {e}"
+            raise
+        finally:
+            self._emit_call_record(ts=ts, t0=t0, usage=usage, ok=ok, error=error)
         return tool_call, usage
+
+    def _emit_call_record(
+        self,
+        *,
+        ts: float,
+        t0: float,
+        usage: UsageStats | None,
+        ok: bool,
+        error: str | None,
+    ) -> None:
+        """Push one LLMCallRecord to the configured sink. No-op when no
+        sink is set. Sink exceptions are swallowed — telemetry is best-
+        effort and must not bubble into the agent loop."""
+        if self.on_llm_call is None:
+            return
+        record = LLMCallRecord(
+            ts=ts,
+            component="reasoner",
+            model=self.model,
+            elapsed_s=time.monotonic() - t0,
+            usage=usage if usage is not None else UsageStats(),
+            ok=ok,
+            error=error,
+        )
+        with contextlib.suppress(Exception):
+            self.on_llm_call(record)
 
     @staticmethod
     def _merge_usage(
-        acc: UsageStats | None, new: UsageStats | None,
+        acc: UsageStats | None,
+        new: UsageStats | None,
     ) -> UsageStats | None:
         """Sum usage across retry attempts. None + X = X (absence is sticky in
         one direction only: if any attempt reported usage, the total reflects it)."""
@@ -316,28 +370,30 @@ class Reasoner:
         on_decision: Callable[[Decision], Awaitable[None] | None],
         terminate_on_done: bool = True,
     ) -> None:
-        """Loop: wait for settling → reason → dispatch → repeat.
+        """Loop: wait for bucket release → reason → dispatch → repeat.
 
         Returns when a `done` decision is dispatched (if terminate_on_done).
-        An `observe` decision does NOT terminate — it just continues watching.
-        A cancelled cycle (None decision) restarts from the settling gate.
+        An `observe` or `wait` decision does NOT terminate — both fall
+        through to the next `wait_for_release` call. A cancelled cycle
+        (None decision) also restarts from the gate.
 
-        PANE_DEAD exit: if `state.pane_dead` is set (Sensor observed the pane
-        die; design §8 known risk #5), this method synthesises a terminal
-        `done(exit_status="error")` decision and returns unconditionally,
-        regardless of `terminate_on_done` — there is nothing left to drive.
+        PANE_DEAD exit: if `state.pane_dead` is set (Sensor observed the
+        pane die; design §8 known risk #5), this method synthesises a
+        terminal `done(exit_status="error")` decision and returns
+        unconditionally — there is nothing left to drive.
+
+        Wake gate: `wait_for_release` (see `gates.py` and
+        `docs/plans/2026-04-29-bucket-as-wake-gate.md`). The bucket's
+        capacity / max_wait_s / priority paths control how often this
+        loop runs — there is no settling-window timeout fallback.
         """
         while True:
-            await wait_for_settling(
-                self.state.interrupt,
-                self.settling_window_s,
-                priority=self.state.priority,
-            )
-            # Check AFTER settling, BEFORE the LLM call. If the pane died
-            # during settling, this short-circuits the LLM round-trip (and
-            # its subsequent send_text → dead-pane TmuxError that would
-            # crash the TaskGroup via agent.handle). The sticky flag on
-            # AgentState is safe against log eviction.
+            await wait_for_release(self.state)
+            # Check after the wake gate, before the LLM call. If the
+            # pane died during the wait, short-circuit the LLM round-
+            # trip (and its subsequent send_text → dead-pane TmuxError
+            # that would crash the TaskGroup via agent.handle). The
+            # sticky flag is safe against log eviction.
             if self.state.pane_dead:
                 decision = Decision(
                     tool_call=ToolCall(
@@ -355,22 +411,23 @@ class Reasoner:
                 return
             decision = await self.reason_once_cancellable()
             if decision is None:
+                # Cycle was cancelled mid-LLM-call by a fresher epoch.
+                # The release for that new tip is in `last_release` and
+                # MUST stay there so the next iteration's wait_for_release
+                # returns immediately and we re-reason on the new state.
                 continue
+            # Defensive consume: build_rich_payload consumes inside its
+            # body, but stub payloads in tests bypass that path. An
+            # unconsumed release would make wait_for_release return
+            # immediately on the next iteration, causing the loop to
+            # spin. Idempotent — a second consume returns None.
+            self.state.consume_release()
             result = on_decision(decision)
             if inspect.isawaitable(result):
                 await result
-            if decision.tool_call.name == "wait":
-                # Suspend until a HIGH event lands rather than spinning the
-                # reasoner every settling window. Without this, `wait` is a
-                # near-no-op and the model gets re-prompted ~3×/s on silent
-                # long-running commands, leading to impatient SIGINTs. Cap
-                # with a safety timeout so a missed event can't deadlock.
-                try:
-                    await asyncio.wait_for(self.state.interrupt.wait(), timeout=10.0)
-                except TimeoutError:
-                    pass
-                continue
-            if decision.tool_call.name == "observe":
-                continue
+            # `wait` tool no longer needs a special-case: the next loop
+            # iteration calls wait_for_release, which already blocks
+            # until something interesting happens (bucket tip, priority,
+            # max_wait watchdog). Same for `observe` — both fall through.
             if terminate_on_done and decision.tool_call.name == "done":
                 return
