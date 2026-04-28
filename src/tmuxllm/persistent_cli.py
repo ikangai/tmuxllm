@@ -236,9 +236,27 @@ def cmd_list() -> int:
     return 0
 
 
-def cmd_send(name: str, goal: str, *, meta: dict | None = None) -> int:
+def cmd_send(
+    name: str,
+    goal: str,
+    *,
+    meta: dict | None = None,
+    wait: bool = False,
+    wait_timeout_s: float = 600.0,
+) -> int:
     """Drop a task envelope in `name`'s inbox; signal the FIFO. Prints
-    the new task id so the caller can pass it to `tmuxllm wait`."""
+    the new task id so the caller can pass it to `tmuxllm wait`.
+
+    When `wait=True`, after queuing the task block until the matching
+    outbox envelope arrives (using `cmd_wait` semantics), then print
+    the envelope and exit with 0 if status=="success", 1 otherwise.
+    The task id is NOT printed in this mode — the result envelope
+    carries it. Lets `tmuxllm send <name> "<goal>" --wait` give a
+    synchronous experience over the underlying async send/wait
+    round-trip; used by the cli.main root-agent auto-routing branch
+    so unmatched intents can be routed to a long-running root without
+    the user seeing the IPC seam.
+    """
     if not p.is_valid_agent_name(name):
         return _die(f"invalid agent name {name!r}", code=2)
     if not p.is_supervisor_alive(name):
@@ -254,8 +272,24 @@ def cmd_send(name: str, goal: str, *, meta: dict | None = None) -> int:
         p.signal_inbox(name)
     except (FileNotFoundError, BrokenPipeError, OSError) as e:
         return _die(f"failed to signal inbox: {e}")
-    print(task.id)
-    return 0
+    if not wait:
+        print(task.id)
+        return 0
+    # Synchronous mode: block on the outbox file, print the result
+    # envelope verbatim, exit with success/failure flavor.
+    out_path = p.outbox_dir(name) / f"{task.id}.json"
+    deadline = time.time() + wait_timeout_s
+    while time.time() < deadline:
+        if out_path.is_file():
+            sys.stdout.write(out_path.read_text())
+            sys.stdout.flush()
+            try:
+                envelope = p.ResultEnvelope.from_json(out_path.read_text())
+            except Exception:  # noqa: BLE001 — defensive: malformed envelope
+                return 1
+            return 0 if envelope.status == "success" else 1
+        time.sleep(0.1)
+    return _die(f"timeout after {wait_timeout_s:g}s waiting for {name}/{task.id}")
 
 
 def cmd_wait(name: str, task_id: str, *, timeout: float = 300.0) -> int:
@@ -393,8 +427,25 @@ def main(argv: list[str]) -> int:
         ap = argparse.ArgumentParser(prog="tmuxllm send")
         ap.add_argument("name")
         ap.add_argument("goal")
+        ap.add_argument(
+            "--wait",
+            action="store_true",
+            help=(
+                "Block on the result envelope, print it on stdout, exit "
+                "0 on status=success / 1 otherwise. Without this flag, "
+                "send returns immediately after queueing the task and "
+                "prints the task id; the caller polls via `tmuxllm wait`."
+            ),
+        )
+        ap.add_argument(
+            "--timeout",
+            type=float,
+            default=600.0,
+            metavar="SECONDS",
+            help="With --wait, give up after SECONDS (default 600).",
+        )
         a = ap.parse_args(rest)
-        return cmd_send(a.name, a.goal)
+        return cmd_send(a.name, a.goal, wait=a.wait, wait_timeout_s=a.timeout)
 
     if verb == "wait":
         ap = argparse.ArgumentParser(prog="tmuxllm wait")

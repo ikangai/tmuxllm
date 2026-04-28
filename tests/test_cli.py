@@ -247,6 +247,106 @@ def test_cli_skill_shim_passes_through_help(tmp_path, monkeypatch, capsys):
     assert "run" in out
 
 
+def test_cli_routes_to_root_agent_when_alive(tmp_path, monkeypatch, capsys):
+    """Phase 5 piece 4: when a persistent agent named 'root' is alive
+    AND no skill matches the goal, cli.main shells out to
+    `tmuxllm send root <goal> --wait` instead of spawning a fresh
+    ephemeral agent."""
+    from tmuxllm import cli as cli_mod
+
+    skills_dir = _make_skill_dir(
+        tmp_path,
+        "audit-tests",
+        "Audit recent commits for missing tests",
+    )
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", skills_dir)
+
+    # Stub is_supervisor_alive so 'root' appears alive without us
+    # actually spawning a supervisor.
+    from tmuxllm import persistent as p_mod
+
+    monkeypatch.setattr(p_mod, "is_supervisor_alive", lambda n: n == "root")
+
+    calls = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+
+        class R:
+            returncode = 42
+
+        return R()
+
+    monkeypatch.setattr(cli_mod.subprocess, "run", fake_run)
+
+    rc = cli_mod.main(["deploy the new pipeline"])
+    assert rc == 42, "should propagate the send-wait exit code"
+    # The call must be the root-routing one, not a dispatch-to-skill one.
+    assert calls == [["tmuxllm", "send", "root", "deploy the new pipeline", "--wait"]]
+    err = capsys.readouterr().err
+    assert "routing via root agent" in err
+
+
+def test_cli_no_root_agent_falls_through_to_ephemeral(tmp_path, monkeypatch):
+    """Without a live root, the existing ephemeral-agent path runs.
+    Backward-compat: nothing changes for users who haven't spawned root."""
+    from tmuxllm import cli as cli_mod
+    from tmuxllm import persistent as p_mod
+
+    skills_dir = _make_skill_dir(tmp_path, "x", "x desc")
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", skills_dir)
+    # Root is dead.
+    monkeypatch.setattr(p_mod, "is_supervisor_alive", lambda _n: False)
+
+    def fake_spawn(_cwd):
+        raise FileNotFoundError("tmux missing — sentinel")
+
+    monkeypatch.setattr(cli_mod, "_spawn_session", fake_spawn)
+
+    rc = cli_mod.main(["something unmatched"])
+    assert rc == 2, "should reach ephemeral path (which hits our sentinel)"
+
+
+def test_cli_no_dispatch_also_skips_root_routing(tmp_path, monkeypatch):
+    """--no-dispatch must also bypass root-routing — its purpose is
+    'force fresh ephemeral execution', and a long-running root agent
+    isn't ephemeral."""
+    from tmuxllm import cli as cli_mod
+    from tmuxllm import persistent as p_mod
+
+    skills_dir = _make_skill_dir(tmp_path, "x", "x desc")
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", skills_dir)
+    monkeypatch.setattr(p_mod, "is_supervisor_alive", lambda n: n == "root")
+
+    def fake_spawn(_cwd):
+        raise FileNotFoundError("tmux missing — sentinel")
+
+    monkeypatch.setattr(cli_mod, "_spawn_session", fake_spawn)
+
+    rc = cli_mod.main(["--no-dispatch", "something"])
+    assert rc == 2, "should reach ephemeral path despite root being alive"
+
+
+def test_cli_json_also_skips_root_routing(tmp_path, monkeypatch):
+    """--json suggests a structured caller; root-routing emits a
+    different envelope shape than --json's contract. Auto-skip so
+    callers get predictable output."""
+    from tmuxllm import cli as cli_mod
+    from tmuxllm import persistent as p_mod
+
+    skills_dir = _make_skill_dir(tmp_path, "x", "x desc")
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", skills_dir)
+    monkeypatch.setattr(p_mod, "is_supervisor_alive", lambda n: n == "root")
+
+    def fake_spawn(_cwd):
+        raise FileNotFoundError("tmux missing — sentinel")
+
+    monkeypatch.setattr(cli_mod, "_spawn_session", fake_spawn)
+
+    rc = cli_mod.main(["--json", "something"])
+    assert rc == 2
+
+
 def test_cli_no_match_falls_through_to_agent(tmp_path, monkeypatch):
     """A goal that doesn't match any skill must fall through to the
     fresh-agent path, not silently no-op."""

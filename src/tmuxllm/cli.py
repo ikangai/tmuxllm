@@ -378,9 +378,35 @@ def main(argv: list[str] | None = None) -> int:
                 check=False,
             ).returncode
 
-    # No skill matched (or dispatch was bypassed). The agent we're
-    # about to spawn is the "root agent" — its system prompt is
-    # extended with AGENTS.md and the skill inventory so it can choose
+    # Phase 5 piece 4: persistent root agent auto-routing. If a
+    # persistent agent named "root" is alive, route the unmatched
+    # intent to it via send --wait so the user gets a synchronous
+    # experience over the underlying async send/wait round-trip.
+    # Same auto-skip conditions as dispatch: --no-dispatch, --json,
+    # and --pane all bypass root-routing too.
+    #
+    # Backward-compatible: without a spawned root agent, the existing
+    # ephemeral-fresh-agent path runs unchanged. The persistent root
+    # is opt-in by being spawned (via `tmuxllm spawn root`).
+    if not args.no_dispatch and not args.json and not args.pane:
+        # Imported lazily so a CLI invocation that doesn't reach this
+        # branch doesn't pay the import cost.
+        from .persistent import is_supervisor_alive  # noqa: PLC0415
+
+        if is_supervisor_alive("root"):
+            print(
+                "tmuxllm: routing via root agent "
+                "(use --no-dispatch to spawn a fresh ephemeral agent instead)",
+                file=sys.stderr,
+            )
+            return subprocess.run(
+                ["tmuxllm", "send", "root", args.goal, "--wait"],
+                check=False,
+            ).returncode
+
+    # No skill matched and no root agent alive (or dispatch was bypassed).
+    # Spawn a fresh ephemeral agent — the legacy path. Its system prompt
+    # is extended with AGENTS.md and the skill inventory so it can choose
     # to invoke a skill itself rather than do everything ad-hoc.
     persona_override = Path(args.agent_persona_file) if args.agent_persona_file else None
     root_system_prompt = _compose_root_agent_prompt(skills, persona_override)

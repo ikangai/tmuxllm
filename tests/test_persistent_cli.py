@@ -80,6 +80,113 @@ def test_send_writes_envelope_and_signals_fifo(runtime_dir, capsys):
         os.close(fd)
 
 
+def test_send_with_wait_blocks_and_returns_envelope_status(runtime_dir, capsys):
+    """Phase 5 piece 5: --wait blocks until outbox lands, prints the
+    envelope, exits with the task's success/failure flavor (success → 0,
+    anything else → 1)."""
+    import threading
+
+    name = "alpha"
+    p.agent_dir(name).mkdir(parents=True)
+    p.inbox_dir(name).mkdir()
+    os.mkfifo(str(p.inbox_fifo(name)))
+    p.pid_file(name).write_text(str(os.getpid()))
+    p.outbox_dir(name).mkdir(parents=True)
+
+    fd = os.open(str(p.inbox_fifo(name)), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+
+        def fake_supervisor():
+            for _ in range(50):
+                items = list(p.inbox_dir(name).iterdir())
+                if items:
+                    task = p.TaskEnvelope.from_json(items[0].read_text())
+                    p.write_result(
+                        name,
+                        p.ResultEnvelope(
+                            id=task.id,
+                            status="success",
+                            summary="ok from fake",
+                            decisions=1,
+                            tokens={
+                                "input_tokens": 1,
+                                "output_tokens": 1,
+                                "cache_read_tokens": 0,
+                                "cache_creation_tokens": 0,
+                            },
+                            started_at=0.0,
+                            completed_at=0.5,
+                        ),
+                    )
+                    return
+                time.sleep(0.05)
+
+        threading.Thread(target=fake_supervisor, daemon=True).start()
+
+        rc = pc.cmd_send(name, "do something", wait=True, wait_timeout_s=5.0)
+        assert rc == 0, "success status should give exit 0"
+        out = capsys.readouterr().out
+        assert '"status": "success"' in out
+        assert "ok from fake" in out
+    finally:
+        os.close(fd)
+
+
+def test_send_with_wait_returns_1_on_failure_status(runtime_dir, capsys):
+    """status=failure → exit 1. The cli.main root-routing branch relies
+    on this to propagate failures from a long-running root agent."""
+    import threading
+
+    name = "alpha"
+    p.agent_dir(name).mkdir(parents=True)
+    p.inbox_dir(name).mkdir()
+    os.mkfifo(str(p.inbox_fifo(name)))
+    p.pid_file(name).write_text(str(os.getpid()))
+    p.outbox_dir(name).mkdir(parents=True)
+
+    fd = os.open(str(p.inbox_fifo(name)), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+
+        def fake_supervisor():
+            for _ in range(50):
+                items = list(p.inbox_dir(name).iterdir())
+                if items:
+                    task = p.TaskEnvelope.from_json(items[0].read_text())
+                    p.write_result(
+                        name,
+                        p.ResultEnvelope(
+                            id=task.id,
+                            status="failure",
+                            summary="task said no",
+                            decisions=2,
+                            tokens={
+                                "input_tokens": 0,
+                                "output_tokens": 0,
+                                "cache_read_tokens": 0,
+                                "cache_creation_tokens": 0,
+                            },
+                            started_at=0.0,
+                            completed_at=0.5,
+                        ),
+                    )
+                    return
+                time.sleep(0.05)
+
+        threading.Thread(target=fake_supervisor, daemon=True).start()
+
+        rc = pc.cmd_send(name, "do something", wait=True, wait_timeout_s=5.0)
+        assert rc == 1
+    finally:
+        os.close(fd)
+
+
+def test_send_help_documents_wait_flag(capsys):
+    with pytest.raises(SystemExit) as ei:
+        pc.main(["send", "--help"])
+    assert ei.value.code == 0
+    assert "--wait" in capsys.readouterr().out
+
+
 def test_wait_returns_envelope_when_outbox_arrives(runtime_dir):
     name = "alpha"
     p.outbox_dir(name).mkdir(parents=True)
