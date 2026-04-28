@@ -14,7 +14,7 @@ loading its next role from the filesystem with `cat`.
 ## What this exists to test
 
 The substrate-purity claim says role specialisation can be done with
-nothing but `cat $SKILL_DIR/roles/<role>.md`. `codebase-trio` is the
+nothing but `cat $TMUXLLM_SKILL_DIR/roles/<role>.md`. `codebase-trio` is the
 multi-process IPC version: two tmuxllm processes each get a fixed role
 via their goal prompt. This skill is the single-conversation version:
 one agent, two roles, switched by reading a role-lens file mid-session.
@@ -58,8 +58,8 @@ Env vars (override defaults):
 ## Channel
 
 ```
-$SKILL_DIR/roles/writer.md     ← role lens, loaded by the agent via cat
-$SKILL_DIR/roles/reviewer.md   ← role lens, loaded by the agent via cat
+$TMUXLLM_SKILL_DIR/roles/writer.md     ← role lens, loaded by the agent via cat
+$TMUXLLM_SKILL_DIR/roles/reviewer.md   ← role lens, loaded by the agent via cat
 $WS/context.md                 ← prepare_context.sh output
 $WS/draft.md                   ← writer's note (intermediate)
 $WS/final.md                   ← reviewer's published entry

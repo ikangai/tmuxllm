@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Codebase-trio-mono — single-conversation role-cycling counterpart to
 # codebase-trio. ONE tmuxllm process performs writer + reviewer roles
-# in sequence, loading each role brief from $SKILL_DIR/roles/*.md via
+# in sequence, loading each role brief from $TMUXLLM_SKILL_DIR/roles/*.md via
 # substrate-pure cat.
 #
 # Why this exists: see SKILL.md "What this exists to test". The
@@ -55,39 +55,39 @@ cat <<INFO
   WS      = $WS
   JOURNAL = $JOURNAL/$DATE.md
   PROFILE = $PROFILE
-  ROLES   = $SKILL_DIR/roles/{writer,reviewer}.md
+  ROLES   = $TMUXLLM_SKILL_DIR/roles/{writer,reviewer}.md
 
 INFO
 
 # Phase 0 (deterministic, no LLM): build the context bundle. Same
 # script codebase-trio uses — context bundles are skill-agnostic.
 echo "[orchestrator] preparing context bundle..."
-WS="$WS" REPO="$REPO" bash "$SKILL_DIR/../codebase-trio/prepare_context.sh"
+WS="$WS" REPO="$REPO" bash "$TMUXLLM_SKILL_DIR/../codebase-trio/prepare_context.sh"
 echo
 
 # Meta-goal: the agent performs both roles in one conversation. The
 # transition is substrate-pure — the agent literally `cat`s the next
-# role brief from $SKILL_DIR/roles/<role>.md.
+# role brief from $TMUXLLM_SKILL_DIR/roles/<role>.md.
 META_GOAL=$(cat <<EOF
 You will produce a codebase journal entry by performing TWO ROLES in
 one tmuxllm session: WRITER, then REVIEWER. The role briefs are at
-\$SKILL_DIR/roles/writer.md and \$SKILL_DIR/roles/reviewer.md.
+\$TMUXLLM_SKILL_DIR/roles/writer.md and \$TMUXLLM_SKILL_DIR/roles/reviewer.md.
 
 Set up:
-  export SKILL_DIR=$SKILL_DIR
+  export SKILL_DIR=$TMUXLLM_SKILL_DIR
   export WS=$WS
   export REPO=$REPO
 
 Procedure:
 
 1. Read your first role brief by running this exact command in the pane:
-     cat \$SKILL_DIR/roles/writer.md
+     cat \$TMUXLLM_SKILL_DIR/roles/writer.md
    That brief tells you what the writer does and how to verify the work
    landed. Follow it.
 
 2. When the writer brief tells you the writer phase is done, do NOT
    call done. Read your second role brief:
-     cat \$SKILL_DIR/roles/reviewer.md
+     cat \$TMUXLLM_SKILL_DIR/roles/reviewer.md
    Follow it. The reviewer brief ends with a done() call — that's where
    the session terminates.
 

@@ -42,7 +42,7 @@ evidence.
 
 4. Confirm the file landed: `ls -l $WS/draft.md && echo drafted`.
 5. As soon as `drafted` is visible in the pane, your writer phase is
-   done. Read the next role brief: `cat $SKILL_DIR/roles/reviewer.md`.
+   done. Read the next role brief: `cat $TMUXLLM_SKILL_DIR/roles/reviewer.md`.
 
 ## What to avoid
 

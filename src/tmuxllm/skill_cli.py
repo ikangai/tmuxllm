@@ -91,13 +91,19 @@ def _cmd_run(name: str, args: list[str], *, dry_run: bool) -> int:
     if skill is None:
         print(f"tmuxllm-skill: no such skill: {name}", file=sys.stderr)
         return 1
+    # Set TMUXLLM_SKILL_DIR so both flavors of skill (run.sh and
+    # prompt-only) can reference their on-disk files (archetypes/,
+    # references/, scripts/, roles/) by stable env-var path. Critical
+    # for prompt-only skills where the LLM-driven agent has no other
+    # way to know where the skill lives.
+    skill_env = {**os.environ, "TMUXLLM_SKILL_DIR": str(skill.path)}
     run_sh = skill.path / "run.sh"
     if run_sh.exists():
         cmd = ["bash", str(run_sh), *args]
         if dry_run:
             print(" ".join(shlex.quote(c) for c in cmd))
             return 0
-        return subprocess.run(cmd, check=False).returncode
+        return subprocess.run(cmd, check=False, env=skill_env).returncode
 
     # Prompt-only skill: construct a tmuxllm goal from body + args.
     goal = f"{skill.body.strip()}\n\n## Goal\n{' '.join(args)}".strip()
@@ -107,6 +113,7 @@ def _cmd_run(name: str, args: list[str], *, dry_run: bool) -> int:
     return subprocess.run(
         ["tmuxllm", "--json", goal],
         check=False,
+        env=skill_env,
     ).returncode
 
 

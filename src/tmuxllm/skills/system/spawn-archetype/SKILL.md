@@ -19,7 +19,7 @@ mechanic is `cat`, write a file, run a command.
 
 User says any variant of "set up a `<role>` agent" where `<role>`
 matches an archetype on disk. Bundled archetypes (`ls
-$SKILL_DIR/archetypes/`):
+$TMUXLLM_SKILL_DIR/archetypes/`):
 
 - **calendar** — calendar assistant (gcalcli for Google Calendar)
 - **email** — email assistant (mutt / himalaya / gmail-cli)
@@ -35,7 +35,7 @@ fall back to `system/spawn-agent` with a hand-composed persona.
 ### Step 1 — Pick the archetype
 
 ```sh
-ls $SKILL_DIR/archetypes/
+ls $TMUXLLM_SKILL_DIR/archetypes/
 ```
 
 Match the user's intent to one of the listed archetype files. If
@@ -45,7 +45,7 @@ doesn't exist as a file.
 ### Step 2 — Read the template
 
 ```sh
-cat $SKILL_DIR/archetypes/<choice>.md
+cat $TMUXLLM_SKILL_DIR/archetypes/<choice>.md
 ```
 
 The template names: role description, recommended profile, CLIs the
