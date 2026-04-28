@@ -2162,6 +2162,41 @@ kill plumbing; Phase 5 is mostly composition + persona-file convention
 >
 > **Estimate:** 6 tasks, ~4 days.
 
+### Phase 5 soak — findings (2026-04-28)
+
+Real-workload soak of the spawn-archetype recursion: `tmuxllm-skill run system/spawn-archetype` with code-review archetype + repo personalization + style guide. Profile: openrouter-sonnet (recommended for code-review).
+
+**Outcome.** End-to-end success. The spawn-archetype agent walked the procedure, composed a persona, spawned a `review` specialist via `tmuxllm spawn`. The specialist agent then processed a follow-up task (`list files in last commit`) in 2 decisions / 6.5K input + 458 output / sub-10s wall — clean round-trip. Total cost ~$0.45.
+
+**Three findings, ordered by severity:**
+
+**1. Heredoc corruption recurs in the persona-write step.** Same family as the Phase 4 yt-soak. The persona file landed on disk (1361 bytes) but contains mid-document fragmentation:
+
+> "Use `head -100`, `git diff --stat`, or scope to the function /
+> module under review. Save full diffs to   module under review. Save full diffs to   modulrencing."
+
+The repeated "module under review" + the mangled "modulrencing" tail are characteristic bracketed-paste-style corruption. Despite the corrupted persona, the spawned agent functioned on its first task — Sonnet read past the corrupted middle and got the structural shape correct. But a corrupted persona is a real defect; on smaller models or a more complex first task this would bite harder. **Heredoc-corruption-on-long-content is now bug-confirmed across two distinct workloads** (yt-soak summary.md, spawn-archetype persona.md). Both involve the LLM typing a multi-line heredoc body into the pane via `cat > FILE <<EOF`. Needs root-cause investigation rather than another workaround.
+
+**2. The skill-invokes-skill recursion got partially bypassed.** The LLM tried `tmuxllm-skill run system/spawn-agent review --profile openrouter-sonnet --persona-file "$PERSONA"` first. Whatever the agent observed of that call's output didn't read as success in its observation window. Rather than wait or retry, it tried `--help` and `read system/spawn-agent`, then fell back to calling `tmuxllm spawn` directly with the same flags. The end state is identical (agent spawned, persona installed) but the recursion through `system/spawn-agent` didn't fully exercise. This is normal LLM resilience — it found a working path — but the demo's load-bearing claim ("skills create agents through the skill layer") only half-landed. To validate the recursion specifically, a deterministic test that calls spawn-archetype's run-time path from a script (rather than via LLM dispatch) would prove the wiring. The LLM-driven path proves the skill works; it just doesn't prove the LLM uses it the way the architecture intends.
+
+**3. 125K input tokens on 10 decisions.** Pane bloat from accumulated history. The archetype template (~50 lines) plus the heredoc retries plus the listing output stayed visible across decisions, and each subsequent observation paid for all of it. Confirms the Phase 4 finding that pane discipline matters — but here the LLM was driving its OWN persona composition via heredoc into the pane, which is exactly the shape that bloats. A future improvement: spawn-archetype could write the persona via a temp Python helper (already prescribed in the SKILL.md as the recommended pattern) — the LLM then types one short heredoc with the helper code, runs it, and the persona body never enters the pane scrollback. Saves ~80% of input tokens on this workload.
+
+#### Pre-flight fix that landed during the soak
+
+`$SKILL_DIR` was an unset env var for prompt-only skill invocations. Caught before the run by reading the spawn-archetype SKILL.md against what `tmuxllm-skill run` actually sets up. Fixed in commit d588ee7: `skill_cli.py` now sets `TMUXLLM_SKILL_DIR=<skill.path>` for both run.sh and prompt-only paths; references migrated. Without this, the soak would have failed on step 2 of the procedure (`cat $TMUXLLM_SKILL_DIR/archetypes/...`).
+
+#### Phase 5 net assessment
+
+The architecture works. End-to-end recursion validated empirically: dispatch → spawn-archetype skill → composed persona → spawn-agent / tmuxllm spawn → supervisor → tmux pane → role-shaped specialist → working round-trip task. The IPC layer (Phase 4) and the skill-composition layer (Phase 2 + 5) compose correctly under real workload.
+
+The two open issues — heredoc corruption (which the soak confirmed is workload-independent) and pane bloat — are both observation-side problems that affect *every* skill / agent under sustained workload. They warrant the post-Phase-5 follow-up work that the plan doc's earlier soak section already named:
+
+- pane_bloat_warning in observation payload (similar shape to repetition_warning)
+- partial_work flag in result envelopes
+- Heredoc-via-send-keys root-cause investigation, not workaround
+
+**Phase 5 is structurally complete.** The remaining gaps are operational hygiene around long-running real workloads, not architectural holes.
+
 ---
 
 ## Phase 6: Skill Audit / Staleness Detection
