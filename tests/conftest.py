@@ -2,6 +2,7 @@ import contextlib
 import os
 import shutil
 import subprocess
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -45,11 +46,39 @@ def tmux_server() -> Iterator[str]:
 
 @pytest.fixture
 def pane_id(tmux_server: str) -> str:
-    """Returns the pane id of the first pane in the test server's session."""
+    """Returns the pane id of the first pane in the test server's session.
+
+    Waits for the pane's interactive shell to reach a prompt before yielding —
+    on machines where zsh/bash startup takes >1s (typical macOS with a heavy
+    rc), tests that fire `send-keys` and poll for an effect within a 2s
+    deadline race the shell init and lose. The probe types a `:` no-op and
+    a unique echo, then polls capture-pane until the echoed value lands;
+    that's a reliable "the shell is reading from the tty" signal.
+    """
     out = subprocess.check_output(
         ["tmux", "-L", tmux_server, "display-message", "-p", "-t", "t", "#{pane_id}"]
     )
-    return out.decode().strip()
+    pane = out.decode().strip()
+
+    sentinel = f"TMUXLLM_READY_{uuid.uuid4().hex[:8]}"
+    subprocess.run(
+        ["tmux", "-L", tmux_server, "send-keys", "-t", pane, f"echo {sentinel}", "Enter"],
+        check=True,
+    )
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        cap = subprocess.check_output(
+            ["tmux", "-L", tmux_server, "capture-pane", "-p", "-t", pane],
+        ).decode()
+        # Accept the bare sentinel echoed by the shell (the line where bash
+        # printed the value). Reject the command-echo line — it contains the
+        # literal `echo {sentinel}` text the user typed, which appears even
+        # before the shell has executed anything.
+        if any(line.strip() == sentinel for line in cap.splitlines()):
+            return pane
+        time.sleep(0.05)
+    pytest.fail(f"shell in pane {pane} did not reach prompt within 5s")
+    return pane  # unreachable, keeps mypy happy
 
 
 @pytest.fixture

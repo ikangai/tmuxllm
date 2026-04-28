@@ -551,6 +551,30 @@ def test_cli_agent_persona_file_threads_through_to_system_prompt(tmp_path, monke
     assert "tmuxllm root agent" not in sp
 
 
+def test_cli_agent_persona_file_missing_path_fails_fast(tmp_path, monkeypatch, capsys):
+    """A typo'd or vanished --agent-persona-file path must not silently fall
+    back to project/user/bundled AGENTS.md — the caller asked for that file
+    specifically. Mirrors `tmuxllm spawn --persona-file`'s validation."""
+    from tmuxllm import cli as cli_mod
+
+    skills_dir = _make_skill_dir(tmp_path, "x", "x desc")
+    monkeypatch.setenv("TMUXLLM_SKILLS_DIR", skills_dir)
+    missing = tmp_path / "does-not-exist.md"
+
+    rc = cli_mod.main(
+        [
+            "--no-dispatch",
+            "--agent-persona-file",
+            str(missing),
+            "anything",
+        ]
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "--agent-persona-file" in err
+    assert str(missing) in err
+
+
 def test_cli_help_documents_agent_persona_file_flag():
     r = subprocess.run(
         [sys.executable, "-m", "tmuxllm.cli", "--help"],

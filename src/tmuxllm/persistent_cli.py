@@ -42,15 +42,19 @@ def _launch_supervisor(name: str, log_path: Path) -> subprocess.Popen:
     a SIGHUP to the calling shell doesn't kill it. Output goes to a
     per-agent log file for postmortem.
     """
-    log_fp = log_path.open("ab")
-    return subprocess.Popen(
-        [sys.executable, "-m", "tmuxllm.persistent_supervisor", name],
-        stdin=subprocess.DEVNULL,
-        stdout=log_fp,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-        close_fds=True,
-    )
+    # Popen dups stdout for the child, so the parent's copy can (and should)
+    # be closed once Popen returns — leaking it across the lifetime of the
+    # returned proc burns one fd per spawn in any embedder that calls this
+    # repeatedly in a single Python process.
+    with log_path.open("ab") as log_fp:
+        return subprocess.Popen(
+            [sys.executable, "-m", "tmuxllm.persistent_supervisor", name],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
 
 
 def _spawn_tmux_session(cwd: str) -> tuple[str, str]:

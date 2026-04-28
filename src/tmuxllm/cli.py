@@ -409,6 +409,12 @@ def main(argv: list[str] | None = None) -> int:
     # is extended with AGENTS.md and the skill inventory so it can choose
     # to invoke a skill itself rather than do everything ad-hoc.
     persona_override = Path(args.agent_persona_file) if args.agent_persona_file else None
+    if persona_override is not None and not persona_override.is_file():
+        print(
+            f"tmuxllm: --agent-persona-file: file not found: {persona_override}",
+            file=sys.stderr,
+        )
+        return 2
     root_system_prompt = _compose_root_agent_prompt(skills, persona_override)
 
     owns_session = False

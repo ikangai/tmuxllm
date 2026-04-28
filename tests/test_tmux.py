@@ -191,6 +191,28 @@ async def test_pane_log_is_created_with_private_mode(tmux_server, pane_id, tmp_p
     assert mode == 0o600, f"pane log mode must be 0o600, got {oct(mode)}"
 
 
+async def test_pane_log_path_with_spaces_is_shell_quoted(tmux_server, pane_id, tmp_path):
+    """pipe-pane evaluates its command via /bin/sh, so a log_dir containing a
+    space would otherwise truncate the redirection target ("cat >> /tmp/has"
+    + literal "space.log" arg). Shell-quoting `path` keeps the redirection
+    intact."""
+    log_dir = tmp_path / "dir with space"
+    log_dir.mkdir()
+    t = TmuxClient(socket=tmux_server, log_dir=log_dir)
+    await t.ensure_pane_log(pane_id)
+    log_path = t.pane_log_path(pane_id)
+    assert log_path.exists()
+    assert log_path.parent == log_dir
+    # The file should accumulate pane output — drive a benign command through
+    # the pane and confirm the bytes land at the quoted path.
+    import asyncio as _asyncio
+    await t.send_keys(pane_id, "echo PANE_LOG_QUOTED_OK")
+    await t.send_named_key(pane_id, "Enter")
+    await _asyncio.sleep(0.4)
+    body = log_path.read_text(errors="replace")
+    assert "PANE_LOG_QUOTED_OK" in body
+
+
 async def test_pane_log_mode_is_reset_on_reuse(tmux_server, pane_id, tmp_path):
     """If a prior run left a world-readable pane log in place, ensure_pane_log
     must tighten it (via fchmod on an O_NOFOLLOW-opened fd) — not just rely

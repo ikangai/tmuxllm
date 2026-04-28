@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -124,7 +125,10 @@ class TmuxClient:
             return path
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self._secure_create_pane_log(path)
-        await self._run("pipe-pane", "-t", pane, f"cat >> {path}")
+        # Shell-quote the path: tmux pipe-pane evaluates the command via /bin/sh,
+        # so a log_dir containing spaces or shell metacharacters would otherwise
+        # truncate the redirection target.
+        await self._run("pipe-pane", "-t", pane, f"cat >> {shlex.quote(str(path))}")
         self._logged_panes.add(pane)
         return path
 
