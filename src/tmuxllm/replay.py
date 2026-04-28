@@ -16,6 +16,7 @@ pane echoed). Writes are line-flushed so a crash doesn't lose the trail.
 Not a replay harness — reconstituting the agent loop from this log is
 Phase-3+ work. What you get now is a structured audit/debug trail.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -29,7 +30,9 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from io import TextIOWrapper
 
+    from .bucket import BucketRelease
     from .events import Event
+    from .llm import LLMCallRecord
     from .reasoner import Decision
 
 
@@ -137,6 +140,25 @@ class SessionLogger:
         payload = _decision_to_dict(d)
         payload["result"] = result
         self._write("dispatch", payload)
+
+    def log_llm_call(self, record: LLMCallRecord) -> None:
+        """Append one `llm_call` JSONL record. One emitted per LLM round-trip
+        (Reasoner streaming call, Compactor summariser call). Schema is the
+        public surface of `LLMCallRecord.to_dict()` — downstream cost/replay
+        tooling depends on it."""
+        self._write("llm_call", record.to_dict())
+
+    def log_bucket_release(self, release: BucketRelease) -> None:
+        """Append one `bucket_release` JSONL record per bucket tip.
+
+        Without this, the existing event/decision/dispatch records don't
+        capture *why* the reasoner woke. The release's drips + cause +
+        total_weight let post-hoc analysis answer "did the bucket tip on
+        capacity or watchdog?" and "what was the score distribution?" —
+        load-bearing for the kind-baseline tuning protocol in the plan's
+        appendix.
+        """
+        self._write("bucket_release", release.to_dict())
 
     def close(self) -> None:
         if self._file is None:

@@ -483,3 +483,55 @@ async def test_run_agent_default_log_path_respects_xdg_state_home(
     assert tmuxllm_state.exists()
     logs = list(tmuxllm_state.glob("session-*.jsonl"))
     assert len(logs) == 1, f"expected one session log, got {[p.name for p in logs]}"
+
+
+# --- bucket_release records (Task 6 of bucket-as-content-carrier plan) ---
+
+
+def test_session_logger_writes_bucket_release_record(tmp_path):
+    """SessionLogger.log_bucket_release writes one JSONL record per call,
+    schema matching BucketRelease.to_dict(). Schema pinned here so the
+    tuning protocol in the plan's appendix can post-hoc parse it."""
+    from tmuxllm.bucket import BucketRelease, Drip
+
+    log = tmp_path / "session.jsonl"
+    logger = SessionLogger(path=log)
+    release = BucketRelease(
+        cause="capacity",
+        drips=(
+            Drip(ts=1.0, score=1.5, kind="cmd_change", payload={"to": "ls"}),
+            Drip(ts=2.0, score=2.0, kind="prompt_ready", payload={}),
+        ),
+        total_weight=3.5,
+    )
+    logger.log_bucket_release(release)
+    logger.close()
+
+    rec = _read_records(log)[0]
+    assert rec["type"] == "bucket_release"
+    assert rec["data"]["cause"] == "capacity"
+    assert rec["data"]["total_weight"] == 3.5
+    assert len(rec["data"]["drips"]) == 2
+    assert rec["data"]["drips"][0]["kind"] == "cmd_change"
+    assert rec["data"]["drips"][0]["score"] == 1.5
+
+
+def test_session_logger_bucket_release_schema_matches_payload(tmp_path):
+    """The session-log record's `data` block must equal what
+    `BucketRelease.to_dict()` returns — the same shape the rich payload
+    carries. Without this, the replay tooling and the LLM see different
+    schemas for the same concept."""
+    from tmuxllm.bucket import BucketRelease, Drip
+
+    log = tmp_path / "session.jsonl"
+    logger = SessionLogger(path=log)
+    release = BucketRelease(
+        cause="priority",
+        drips=(Drip(ts=0.0, score=10.5, kind="pattern_match", payload={"name": "password"}),),
+        total_weight=10.5,
+    )
+    logger.log_bucket_release(release)
+    logger.close()
+
+    rec = _read_records(log)[0]
+    assert rec["data"] == release.to_dict()

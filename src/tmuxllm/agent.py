@@ -196,7 +196,11 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
     else:
         resolved_log_path = cfg.session_log_path
     session_logger = SessionLogger(path=resolved_log_path)
-    state = AgentState(max_events=profile.layer2_max_events, on_push=session_logger.log_event)
+    state = AgentState(
+        max_events=profile.layer2_max_events,
+        on_push=session_logger.log_event,
+        on_release=session_logger.log_bucket_release,
+    )
 
     await install_pane_hooks(t, cfg.pane, socket_path=cfg.socket_path)
     pipeline = PipelineRunner(tmux=t, pane=cfg.pane, state=state, socket_path=cfg.socket_path)
