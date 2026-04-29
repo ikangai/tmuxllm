@@ -1,31 +1,9 @@
 from __future__ import annotations
 
-import importlib.resources
 import os
-import shlex
 from pathlib import Path
 
 from .tmux import TmuxClient
-
-
-def _agent_trigger_path() -> str:
-    ref = importlib.resources.files("tmuxllm").joinpath("scripts/agent-trigger")
-    return str(ref)
-
-
-def _build_hook_cmd(*, kind: str, trigger: str, socket_path: str) -> str:
-    """Build the tmux `run-shell 'CMD'` string that fires agent-trigger.
-
-    Uses shlex.quote on user-supplied paths so spaces / single quotes don't
-    break the surrounding single-quote wrapping tmux uses for run-shell.
-    """
-    env = f"TMUXLLM_SOCKET={shlex.quote(socket_path)}"
-    inner = f"{env} {shlex.quote(trigger)} {kind} #{{pane_id}}"
-    # tmux's run-shell expects a single string arg; wrap in single quotes,
-    # escaping any single quotes that shlex.quote already produced (they close
-    # our outer wrapper).
-    wrapped = inner.replace("'", "'\\''")
-    return f"run-shell '{wrapped}'"
 
 
 async def _normalise_pane_shell(t: TmuxClient, pane: str) -> None:

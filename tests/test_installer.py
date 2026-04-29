@@ -84,40 +84,6 @@ async def test_install_runs_pane_normalisation_after_hooks(
     assert content == ["alpha", "beta", "gamma"], f"unexpected content: {content!r}"
 
 
-def test_build_hook_cmd_survives_single_quote_in_path():
-    """Generated tmux command must be shell-safe even when the path contains single quotes."""
-    import subprocess
-
-    from tmuxllm.installer import _build_hook_cmd
-
-    tricky = "/tmp/has 'single'/quotes.sock"
-    cmd = _build_hook_cmd(kind="activity", trigger="/bin/trigger", socket_path=tricky)
-    # Strip the run-shell wrapper and pass the inner string to sh -c.
-    # If quoting is broken, sh will either error or mis-parse.
-    assert cmd.startswith("run-shell ")
-    inner = cmd[len("run-shell ") :].strip()
-    # tmux passes inner to sh -c after its own parsing; simulate with shell.
-    # Unwrap the outer single quotes tmux uses.
-    assert inner.startswith("'") and inner.endswith("'"), f"expected ' wrapping: {inner!r}"
-    inner_unwrapped = inner[1:-1].replace("'\\''", "'")
-    r = subprocess.run(
-        ["sh", "-c", f'set -- {inner_unwrapped}; echo "args=$#"'],
-        capture_output=True,
-        text=True,
-    )
-    assert r.returncode == 0, f"shell rejected inner cmd: {r.stderr}"
-
-
-def test_build_hook_cmd_contains_kind_and_paths():
-    from tmuxllm.installer import _build_hook_cmd
-
-    cmd = _build_hook_cmd(kind="activity", trigger="/tmp/trig", socket_path="/tmp/s.sock")
-    assert "activity" in cmd
-    assert "/tmp/trig" in cmd
-    assert "/tmp/s.sock" in cmd
-    assert "#{pane_id}" in cmd
-
-
 # --- pipe-pane: replaces the broken alert-activity hook path ---
 
 

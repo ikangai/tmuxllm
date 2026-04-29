@@ -14,7 +14,7 @@ def _pane_output_trigger_path() -> str:
 
     Lazy import-style helper (rather than module-level constant) so test
     code can monkeypatch at the call site without importing this module's
-    private constant. Same pattern as `installer._agent_trigger_path`.
+    private constant.
     """
     ref = importlib.resources.files("tmuxllm").joinpath("scripts/pane-output-trigger")
     return str(ref)

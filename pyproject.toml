@@ -38,7 +38,6 @@ where = ["src"]
 [tool.setuptools.package-data]
 tmuxllm = [
     "AGENTS.md",
-    "scripts/agent-trigger",
     "scripts/pane-output-trigger",
     "profiles/*.yaml",
     # Skills tree: top-level + namespaced (system/author-skill, etc.) +

@@ -1,6 +1,0 @@
-#!/bin/sh
-# agent-trigger KIND PANE_ID — send "KIND PANE_ID\n" to the Unix socket.
-# Invoked from tmux hooks; must complete in <5ms. Errors ignored.
-# Uses BSD/GNU-nc's -U (unix socket) and -w (idle timeout).
-: "${TMUXLLM_SOCKET:=$HOME/.tmuxllm/agent.sock}"
-printf '%s %s\n' "$1" "$2" | nc -U -w 1 "$TMUXLLM_SOCKET" 2>/dev/null || true
