@@ -22,6 +22,41 @@ from .providers import list_bundled_profiles, resolve_profile
 from .skills import SkillSpec, default_skill_dirs, discover_skills
 
 
+def _load_dotenv() -> None:
+    """Load KEY=VALUE pairs from `.env` (searched CWD-upward) into the
+    environment, without overriding values already set by the shell.
+
+    Hand-rolled to avoid pulling in `python-dotenv` for ~10 lines of
+    parsing. Standard niceties supported: # comments, blank lines,
+    surrounding single/double quotes. Multi-line values, escape
+    sequences, and `${VAR}` substitution are out of scope — anyone who
+    needs those should source the file from their shell instead.
+
+    `os.environ.setdefault` so an explicit shell export still wins —
+    useful for one-off overrides without editing the project's .env.
+    No-op when no .env is found anywhere on the path to root.
+    """
+    cwd = Path.cwd()
+    env_file: Path | None = None
+    for d in (cwd, *cwd.parents):
+        candidate = d / ".env"
+        if candidate.is_file():
+            env_file = candidate
+            break
+    if env_file is None:
+        return
+    for raw in env_file.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
 def _load_agents_md(persona_override_path: Path | None = None) -> str:
     """Find and read AGENTS.md in precedence order.
 
@@ -253,6 +288,10 @@ def _run_agent_exit_code(cfg: AgentConfig, *, as_json: bool = False) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Parse argv, spawn or attach to a tmux pane, and run the agent loop."""
+    # Project-local .env wins over an absent shell var but loses to an
+    # explicit export — so users can keep API keys in `.env` without a
+    # global shell export, and still one-off override via `KEY=… tmuxllm`.
+    _load_dotenv()
     # Pre-argparse intercept for sub-verbs:
     #   `tmuxllm skill <verb> ...` → tmuxllm-skill
     #   `tmuxllm {spawn,list,send,wait,kill} ...` → persistent agent verbs

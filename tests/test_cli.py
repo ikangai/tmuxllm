@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -632,3 +633,83 @@ def test_cli_passes_composed_system_prompt_to_agent(tmp_path, monkeypatch):
     assert "ROOT-AGENT-MARKER-789" in sp, "AGENTS.md content must be in the system prompt"
     assert "audit-tests" in sp, "skill inventory must be in the system prompt"
     assert "send_text" in sp, "default system prompt must still be the base"
+
+
+# --- _load_dotenv ---
+#
+# Loads project-local .env into os.environ before main() reads any keys, so
+# the project's `.env` (typical layout) becomes authoritative without the
+# user having to source it manually or set a global shell export.
+
+
+def test_load_dotenv_reads_keys_from_env_file(tmp_path, monkeypatch):
+    """A .env in CWD with KEY=VALUE lines lands in os.environ."""
+    from tmuxllm.cli import _load_dotenv
+
+    (tmp_path / ".env").write_text("FOO_KEY_FROM_DOTENV=hello\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FOO_KEY_FROM_DOTENV", raising=False)
+    _load_dotenv()
+    assert os.environ.get("FOO_KEY_FROM_DOTENV") == "hello"
+
+
+def test_load_dotenv_does_not_override_existing_shell_env(tmp_path, monkeypatch):
+    """setdefault semantics — explicitly exported shell vars win over .env.
+    Lets a user one-off override the project's .env without editing it."""
+    from tmuxllm.cli import _load_dotenv
+
+    (tmp_path / ".env").write_text("BAR_KEY_FROM_DOTENV=from-dotenv\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BAR_KEY_FROM_DOTENV", "from-shell")
+    _load_dotenv()
+    assert os.environ.get("BAR_KEY_FROM_DOTENV") == "from-shell"
+
+
+def test_load_dotenv_walks_up_to_parent_dirs(tmp_path, monkeypatch):
+    """Run from a subdir; the .env at the project root still gets found.
+    Mirrors `python-dotenv`'s `find_dotenv()` semantics."""
+    from tmuxllm.cli import _load_dotenv
+
+    (tmp_path / ".env").write_text("BAZ_KEY_FROM_DOTENV=parent\n")
+    sub = tmp_path / "sub" / "deeper"
+    sub.mkdir(parents=True)
+    monkeypatch.chdir(sub)
+    monkeypatch.delenv("BAZ_KEY_FROM_DOTENV", raising=False)
+    _load_dotenv()
+    assert os.environ.get("BAZ_KEY_FROM_DOTENV") == "parent"
+
+
+def test_load_dotenv_skips_comments_and_blanks_strips_quotes(tmp_path, monkeypatch):
+    """Standard dotenv niceties: # comments, blank lines, surrounding
+    single/double quotes. Anything fancier (multi-line, escapes,
+    substitution) is out of scope."""
+    from tmuxllm.cli import _load_dotenv
+
+    (tmp_path / ".env").write_text(
+        "# this is a comment\n"
+        "\n"
+        'QUOTED_DOUBLE_FROM_DOTENV="with spaces"\n'
+        "QUOTED_SINGLE_FROM_DOTENV='also spaced'\n"
+        "PLAIN_FROM_DOTENV=plain\n"
+        "  # indented comment\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    for k in (
+        "QUOTED_DOUBLE_FROM_DOTENV",
+        "QUOTED_SINGLE_FROM_DOTENV",
+        "PLAIN_FROM_DOTENV",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    _load_dotenv()
+    assert os.environ.get("QUOTED_DOUBLE_FROM_DOTENV") == "with spaces"
+    assert os.environ.get("QUOTED_SINGLE_FROM_DOTENV") == "also spaced"
+    assert os.environ.get("PLAIN_FROM_DOTENV") == "plain"
+
+
+def test_load_dotenv_no_op_when_no_env_file(tmp_path, monkeypatch):
+    """Missing .env is the common case — no error, no warning."""
+    from tmuxllm.cli import _load_dotenv
+
+    monkeypatch.chdir(tmp_path)
+    # Should not raise.
+    _load_dotenv()
