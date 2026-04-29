@@ -656,3 +656,105 @@ async def test_regex_pass_debounce_survives_wallclock_jump(monkeypatch):
     await asyncio.sleep(0.03)
     await scanner.scan_once()
     assert calls == 2, "debounce must use monotonic clock, not wall-clock"
+
+
+# --- CONTENT_CHANGED: capture-pane content-hash diff ---
+#
+# RegexScanner already captures the pane every 100 ms. Hashing it lets
+# us emit a CONTENT_CHANGED event whenever the visible content changes,
+# even when no curated pattern matched. This is a fallback edge signal
+# alongside the pipe-pane ACTIVITY trigger; together they ensure the
+# bucket sees movement regardless of which detection path catches it
+# first.
+
+
+async def test_content_changed_emits_when_pane_text_changes():
+    """First capture sets the baseline; second capture with different
+    text emits CONTENT_CHANGED with `chars_delta` reflecting the diff
+    size. This is the channel the user originally described as
+    'every change can be diffed so there's a hard number of how many
+    chars have changed.'"""
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    captures = ["initial state of pane", "completely different content here"]
+    idx = 0
+
+    async def fake_capture() -> str:
+        nonlocal idx
+        out = captures[idx]
+        idx += 1
+        return out
+
+    events: list = []
+    scanner = RegexScanner(
+        DEFAULT_PATTERNS, capture=fake_capture, on_event=events.append, min_interval_s=0.0
+    )
+    await scanner.scan_once()  # baseline; no event
+    await scanner.scan_once()  # diff; CONTENT_CHANGED
+
+    content_events = [e for e in events if e.kind is Kind.CONTENT_CHANGED]
+    assert len(content_events) == 1
+    payload = content_events[0].payload
+    assert "chars_delta" in payload
+    # The size delta should reflect the absolute character difference
+    # between "initial state of pane" (21 chars) and "completely
+    # different content here" (34 chars).
+    assert payload["chars_delta"] == abs(len(captures[1]) - len(captures[0]))
+
+
+async def test_content_changed_does_not_emit_when_pane_text_unchanged():
+    """If the pane text hash matches the previous scan, no CONTENT_CHANGED.
+    Otherwise a quiet pane with sticky output would fire one synthetic
+    drip per scan_once (10 Hz), drowning the bucket in noise."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    async def fake_capture() -> str:
+        return "stable pane content"
+
+    events: list = []
+    scanner = RegexScanner(
+        DEFAULT_PATTERNS, capture=fake_capture, on_event=events.append, min_interval_s=0.0
+    )
+    for _ in range(5):
+        await scanner.scan_once()
+
+    content_events = [e for e in events if e.kind is Kind.CONTENT_CHANGED]
+    assert content_events == [], (
+        f"expected zero CONTENT_CHANGED on unchanged pane; got {len(content_events)}"
+    )
+
+
+async def test_content_changed_does_not_double_count_with_pattern_match():
+    """When a pattern matches, the trajectory already carries the
+    relevant signal — emitting CONTENT_CHANGED on the same scan would
+    duplicate. The bucket would still tip eventually, but the trace
+    would carry redundant drips. Skip CONTENT_CHANGED on scans that
+    also produced a PATTERN_MATCH."""
+    from tmuxllm.classifier import DEFAULT_PATTERNS
+    from tmuxllm.sensor import RegexScanner
+
+    captures = ["clean pane", "Please enter sudo Password: "]
+    idx = 0
+
+    async def fake_capture() -> str:
+        nonlocal idx
+        out = captures[idx]
+        idx += 1
+        return out
+
+    events: list = []
+    scanner = RegexScanner(
+        DEFAULT_PATTERNS, capture=fake_capture, on_event=events.append, min_interval_s=0.0
+    )
+    await scanner.scan_once()  # baseline, "clean pane", no events
+    await scanner.scan_once()  # password pattern hits
+
+    pattern = [e for e in events if e.kind is Kind.PATTERN_MATCH]
+    content = [e for e in events if e.kind is Kind.CONTENT_CHANGED]
+    assert len(pattern) == 1
+    assert content == [], (
+        f"PATTERN_MATCH already covers the change; CONTENT_CHANGED is redundant. "
+        f"got {len(content)} content events alongside {len(pattern)} pattern events"
+    )

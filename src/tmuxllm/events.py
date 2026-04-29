@@ -10,7 +10,7 @@ class Tier(Enum):
 
 
 class Kind(Enum):
-    ACTIVITY = "activity"  # raw alert-activity
+    ACTIVITY = "activity"  # raw pane output (pipe-pane trigger; was alert-activity)
     SILENCE = "silence"  # alert-silence (armed settling gate)
     BELL = "bell"  # alert-bell
     CMD_CHANGE = "cmd_change"  # pane_current_command changed
@@ -20,6 +20,14 @@ class Kind(Enum):
     ALT_SCREEN_CHANGE = "alt_screen_change"  # pane entered/exited alternate-screen buffer
     PATTERN_MATCH = "pattern_match"  # curated regex hit
     PANE_DEAD = "pane_dead"  # pane closed
+    # Visible pane content (post-capture-pane) changed since the previous
+    # 100ms scan. Carries `chars_delta` so the bucket can later use this as
+    # a real content-weight signal (instead of fixed per-Kind baselines).
+    CONTENT_CHANGED = "content_changed"
+    # Synthetic drip from the pipeline scan loop — guarantees the bucket
+    # gets at least one drip per heartbeat-interval, so a totally silent
+    # pane still produces a max_wait release within bounded time.
+    HEARTBEAT = "heartbeat"
 
 
 @dataclass

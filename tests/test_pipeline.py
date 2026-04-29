@@ -119,3 +119,65 @@ async def test_scan_loop_drives_state_tick(short_tmp, tmux_server, pane_id):
     await asyncio.wait_for(task, timeout=2.0)
 
     assert state.tick_calls >= 2
+
+
+async def test_pipeline_emits_heartbeat_after_idle(short_tmp, tmux_server, pane_id):
+    """Heartbeat watchdog: a totally idle pane (no output, no commands)
+    must still produce a HEARTBEAT drip every `heartbeat_s` so the bucket
+    can never go indefinitely silent. Closes the bug class found in the
+    wake-gate Task 4 stall: any single missed event leaves the reasoner
+    blocked forever otherwise.
+    """
+    from tmuxllm.events import Kind
+
+    t = TmuxClient(socket=tmux_server)
+    sock_path = short_tmp / "agent.sock"
+    await install_pane_hooks(t, pane_id, socket_path=str(sock_path))
+
+    state = AgentState()
+    # Tight heartbeat for the test — production default is 60s.
+    runner = PipelineRunner(t, pane_id, state, socket_path=str(sock_path), heartbeat_s=0.3)
+    task = asyncio.create_task(runner.run())
+    await runner.ready.wait()
+
+    # Poll for heartbeats to land. Don't drive any pane work — the only
+    # path producing HEARTBEAT events should be the scan_loop watchdog.
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while asyncio.get_running_loop().time() < deadline:  # noqa: ASYNC110
+        heartbeats = [ev for ev in state.recent_events() if ev.kind is Kind.HEARTBEAT]
+        if len(heartbeats) >= 2:
+            break
+        await asyncio.sleep(0.05)
+
+    runner.stop()
+    await asyncio.wait_for(task, timeout=2.0)
+
+    heartbeats = [ev for ev in state.recent_events() if ev.kind is Kind.HEARTBEAT]
+    assert len(heartbeats) >= 2, (
+        f"expected ≥2 heartbeats with heartbeat_s=0.3 over ~2s; got {len(heartbeats)}"
+    )
+
+
+async def test_pipeline_default_heartbeat_does_not_fire_quickly(short_tmp, tmux_server, pane_id):
+    """Production default is generous (60s), so a short test window
+    must not see a heartbeat. This pins the default at "occasional",
+    not "noisy" — the heartbeat is a defensive backstop, not a primary
+    drip source."""
+    from tmuxllm.events import Kind
+
+    t = TmuxClient(socket=tmux_server)
+    sock_path = short_tmp / "agent.sock"
+    await install_pane_hooks(t, pane_id, socket_path=str(sock_path))
+
+    state = AgentState()
+    runner = PipelineRunner(t, pane_id, state, socket_path=str(sock_path))
+    task = asyncio.create_task(runner.run())
+    await runner.ready.wait()
+    await asyncio.sleep(0.35)
+    runner.stop()
+    await asyncio.wait_for(task, timeout=2.0)
+
+    heartbeats = [ev for ev in state.recent_events() if ev.kind is Kind.HEARTBEAT]
+    assert heartbeats == [], (
+        f"default heartbeat must be ≫ 0.35s (production: 60s); got {len(heartbeats)}"
+    )

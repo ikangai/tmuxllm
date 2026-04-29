@@ -238,6 +238,13 @@ class RegexScanner:
     # the agent hangs forever between decisions despite the pane
     # being functionally idle.
     _prev_hits: dict[str, str] = field(init=False, default_factory=dict)
+    # Hash of the previous scan's pane text. None until first capture.
+    # Used to emit `CONTENT_CHANGED` when the visible pane content
+    # changes between scans without matching any curated pattern. The
+    # hash compresses the comparison so we don't keep a 600-line text
+    # buffer alive between scans.
+    _prev_text_hash: int | None = field(init=False, default=None)
+    _prev_text_len: int = field(init=False, default=0)
 
     def __post_init__(self) -> None:
         self._matcher = PatternMatcher(self.patterns)
@@ -253,12 +260,14 @@ class RegexScanner:
         text = await self.capture()
         hits = self._matcher.scan(text)
         new_fingerprints: dict[str, str] = {h.name: h.sample for h in hits}
+        any_pattern_emitted = False
         for h in hits:
             # Suppress an emit when the same pattern name with the same
             # sample fired in the previous scan — the pane hasn't
             # changed in a way the LLM hasn't already seen.
             if self._prev_hits.get(h.name) == h.sample:
                 continue
+            any_pattern_emitted = True
             self.on_event(
                 Event(
                     ts=ts,
@@ -275,3 +284,26 @@ class RegexScanner:
                 )
             )
         self._prev_hits = new_fingerprints
+
+        # Content-hash diff. Emit CONTENT_CHANGED if the pane text changed
+        # since the last scan AND no PATTERN_MATCH already covered it
+        # (PATTERN_MATCH already carries the relevant trajectory). Skips
+        # the very first scan (baseline). `chars_delta` is the absolute
+        # difference in length — a coarse proxy for how much changed,
+        # the scaffolding for an eventual content-weight bucket channel.
+        text_hash = hash(text)
+        if (
+            self._prev_text_hash is not None
+            and text_hash != self._prev_text_hash
+            and not any_pattern_emitted
+        ):
+            self.on_event(
+                Event(
+                    ts=ts,
+                    tier=Tier.LOW,
+                    kind=Kind.CONTENT_CHANGED,
+                    payload={"chars_delta": abs(len(text) - self._prev_text_len)},
+                )
+            )
+        self._prev_text_hash = text_hash
+        self._prev_text_len = len(text)

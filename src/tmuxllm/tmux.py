@@ -2,10 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.resources
 import os
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
+
+
+def _pane_output_trigger_path() -> str:
+    """Resolve the bundled pane-output-trigger script path.
+
+    Lazy import-style helper (rather than module-level constant) so test
+    code can monkeypatch at the call site without importing this module's
+    private constant. Same pattern as `installer._agent_trigger_path`.
+    """
+    ref = importlib.resources.files("tmuxllm").joinpath("scripts/pane-output-trigger")
+    return str(ref)
 
 
 @dataclass(frozen=True)
@@ -100,12 +112,27 @@ class TmuxClient:
         safe_pane = pane.replace("/", "_").replace("%", "pct")
         return self.log_dir / f"tmuxllm-panelog-{sock}-{safe_pane}.log"
 
-    async def ensure_pane_log(self, pane: str) -> Path:
+    async def ensure_pane_log(self, pane: str, *, socket_path: str | None = None) -> Path:
         """Idempotently enable pipe-pane retention for `pane`. Returns the log path.
 
         Alt-screen TUIs (less, vim, htop) overwrite the visible screen and their
         content is not in tmux scrollback after exit. Routing every byte through
         `pipe-pane` to a persistent log gives the reasoner a faithful history.
+
+        When `socket_path` is provided, the pipe-pane command is the bundled
+        `pane-output-trigger` script which writes every byte to the log AND
+        emits debounced `activity <pane>` lines to that socket. tmux only
+        allows one `pipe-pane` per pane, so retention and activity-trigger
+        are combined into one process. See
+        `docs/plans/2026-04-29-sensor-stall-investigation.md` for why this
+        replaces the old alert-activity hook path.
+
+        Idempotent per-instance: if the same TmuxClient already piped this
+        pane, this is a no-op. Combine that with `install_pane_hooks`
+        running first (in `agent.run_agent`) so the activity trigger is
+        installed before `_normalise_pane_shell`'s `send_keys` call hits
+        this method without a socket_path and would otherwise install the
+        plain log-only pipe.
 
         The log contains every byte the pane emits, including LLM-observed
         secrets if they happen to be echoed. Creation uses O_CREAT|O_EXCL|
@@ -125,10 +152,19 @@ class TmuxClient:
             return path
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self._secure_create_pane_log(path)
-        # Shell-quote the path: tmux pipe-pane evaluates the command via /bin/sh,
-        # so a log_dir containing spaces or shell metacharacters would otherwise
-        # truncate the redirection target.
-        await self._run("pipe-pane", "-t", pane, f"cat >> {shlex.quote(str(path))}")
+        # Shell-quote everything: tmux pipe-pane evaluates the command via
+        # /bin/sh, so paths with spaces or shell metacharacters would
+        # otherwise truncate the redirection target or break argv.
+        if socket_path is None:
+            cmd = f"cat >> {shlex.quote(str(path))}"
+        else:
+            trigger = _pane_output_trigger_path()
+            cmd = (
+                f"TMUXLLM_SOCKET={shlex.quote(socket_path)} "
+                f"{shlex.quote(trigger)} "
+                f"{shlex.quote(str(path))} {shlex.quote(pane)}"
+            )
+        await self._run("pipe-pane", "-t", pane, cmd)
         self._logged_panes.add(pane)
         return path
 

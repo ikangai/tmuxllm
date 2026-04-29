@@ -110,6 +110,16 @@ _KIND_BASELINE: dict[Kind, float] = {
     Kind.MODE_CHANGE: 1.0,
     Kind.ALT_SCREEN_CHANGE: 5.0,
     Kind.PATTERN_MATCH: 3.0,
+    # CONTENT_CHANGED is a near-duplicate signal of ACTIVITY (raw output
+    # from pipe-pane); same baseline, but carries `chars_delta` for the
+    # eventual content_weight channel (deferred plan).
+    Kind.CONTENT_CHANGED: 0.1,
+    # HEARTBEAT — small enough not to tip on its own. Its job is to keep
+    # `_first_nonempty_mono` ticking on a totally silent pane so the
+    # max_wait watchdog still fires within `heartbeat_s + max_wait_s`.
+    # If a real event lands first, this drip rides along in the release;
+    # the LLM treats it as a "nothing-much-happened" marker.
+    Kind.HEARTBEAT: 0.1,
     # PANE_DEAD intentionally absent — handled via the priority path,
     # never via routine baseline accumulation.
 }

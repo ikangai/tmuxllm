@@ -4,29 +4,12 @@ from tmuxllm.installer import install_pane_hooks
 from tmuxllm.tmux import TmuxClient
 
 
-@pytest.mark.tmux
-async def test_install_sets_monitor_options(tmux_server, pane_id, tmp_path):
-    t = TmuxClient(socket=tmux_server)
-    socket_path = tmp_path / "agent.sock"
-    await install_pane_hooks(t, pane_id, socket_path=str(socket_path))
-
-    monitor_activity = await t._run("show-options", "-t", pane_id, "-p", "monitor-activity")
-    assert "on" in monitor_activity
-    monitor_bell = await t._run("show-options", "-t", pane_id, "-p", "monitor-bell")
-    assert "on" in monitor_bell
-
-
-@pytest.mark.tmux
-async def test_install_sets_hooks_for_activity_silence_bell(tmux_server, pane_id, tmp_path):
-    t = TmuxClient(socket=tmux_server)
-    socket_path = tmp_path / "agent.sock"
-    await install_pane_hooks(t, pane_id, socket_path=str(socket_path))
-
-    hooks_out = await t._run("show-hooks", "-t", pane_id)
-    assert "alert-activity" in hooks_out
-    assert "alert-silence" in hooks_out
-    assert "alert-bell" in hooks_out
-    assert "agent-trigger" in hooks_out
+# Removed: test_install_sets_monitor_options /
+# test_install_sets_hooks_for_activity_silence_bell. The
+# alert-activity/-silence/-bell hook path was non-functional in
+# production (see docs/plans/2026-04-29-sensor-stall-investigation.md).
+# install_pane_hooks now uses pipe-pane via ensure_pane_log instead;
+# tests for that path live further down in this file.
 
 
 @pytest.mark.tmux
@@ -133,3 +116,83 @@ def test_build_hook_cmd_contains_kind_and_paths():
     assert "/tmp/trig" in cmd
     assert "/tmp/s.sock" in cmd
     assert "#{pane_id}" in cmd
+
+
+# --- pipe-pane: replaces the broken alert-activity hook path ---
+
+
+@pytest.mark.tmux
+async def test_install_sets_pipe_pane_to_output_trigger(tmux_server, pane_id, tmp_path):
+    """install_pane_hooks must wire `tmux pipe-pane` to the bundled
+    pane-output-trigger script. Verifies via tmux's `display-message`
+    pane_pipe flag — `1` means pipe-pane is active for this pane.
+
+    Without this, the broken alert-activity hook path is the only edge-
+    driven event source — and per
+    `docs/plans/2026-04-29-sensor-stall-investigation.md` it has never
+    fired in production. pipe-pane bypasses tmux's monitor-* gating
+    entirely.
+    """
+    t = TmuxClient(socket=tmux_server)
+    socket_path = tmp_path / "agent.sock"
+    await install_pane_hooks(t, pane_id, socket_path=str(socket_path))
+    pipe_flag = await t._run("display-message", "-p", "-t", pane_id, "#{pane_pipe}")
+    assert pipe_flag.strip() == "1", f"expected pipe-pane active; got {pipe_flag!r}"
+
+
+@pytest.mark.tmux
+async def test_pipe_pane_emits_activity_on_output(tmux_server, pane_id, short_tmp):
+    """End-to-end: with pipe-pane installed, output to the pane must
+    arrive at the agent socket as `activity <pane>` lines. This is the
+    exact failure mode that left the wake-gate Task 4 stall — output
+    visible in capture-pane but no event reached the listener.
+
+    Uses `short_tmp` (not `tmp_path`) because pytest's tmp_path lives
+    deep enough on macOS to exceed AF_UNIX SUN_PATH (104 bytes).
+    """
+    import asyncio
+    import os
+
+    t = TmuxClient(socket=tmux_server)
+    socket_path = short_tmp / "agent.sock"
+
+    # Stand up a tiny listener mirroring HookListener's protocol.
+    received: list[str] = []
+    if os.path.exists(socket_path):
+        os.unlink(socket_path)
+    socket_path.parent.mkdir(parents=True, exist_ok=True)
+
+    async def accept(reader, writer):
+        try:
+            async for line in reader:
+                received.append(line.decode().strip())
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_unix_server(accept, path=str(socket_path))
+
+    try:
+        await install_pane_hooks(t, pane_id, socket_path=str(socket_path))
+        await asyncio.sleep(0.5)  # let the trigger spin up
+        baseline = len(received)
+        # Trigger output. send-keys + Enter produces output (the typed
+        # text + the command's stdout + the next prompt).
+        await t.send_keys(pane_id, "echo PIPE_PANE_TEST_MARKER")
+        await t.send_named_key(pane_id, "Enter")
+
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while asyncio.get_running_loop().time() < deadline:  # noqa: ASYNC110
+            if len(received) > baseline:
+                break
+            await asyncio.sleep(0.05)
+
+        new = received[baseline:]
+        assert any(line.startswith("activity") for line in new), (
+            f"expected at least one 'activity' line; got {new!r}"
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
+        if os.path.exists(socket_path):
+            os.unlink(socket_path)

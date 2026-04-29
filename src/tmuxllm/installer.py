@@ -63,18 +63,26 @@ async def _normalise_pane_shell(t: TmuxClient, pane: str) -> None:
 
 
 async def install_pane_hooks(t: TmuxClient, pane: str, *, socket_path: str) -> None:
+    """Wire the pane to the agent's edge-signal pipeline.
+
+    Routes every byte the pane emits through the bundled pane-output-
+    trigger via tmux's `pipe-pane`. The trigger writes the byte to the
+    pane log (preserving alt-screen retention) AND emits a debounced
+    `activity <pane>` line to `socket_path`, where `HookListener` is
+    waiting. tmux only allows one pipe-pane per pane, so retention and
+    activity-trigger are necessarily combined.
+
+    Replaces the previous alert-activity / alert-silence / alert-bell
+    hook setup, which never fired in production: tmux's monitor-activity
+    only triggers an alert on non-current windows of attached clients,
+    and the agent runs single-pane detached. See
+    `docs/plans/2026-04-29-sensor-stall-investigation.md`.
+    """
     os.makedirs(Path(socket_path).parent, exist_ok=True)
-    trigger = _agent_trigger_path()
-    await t.set_option(pane, "monitor-activity", "on")
-    await t.set_option(pane, "monitor-silence", "1")
-    await t.set_option(pane, "monitor-bell", "on")
-    for hook_name, kind in [
-        ("alert-activity", "activity"),
-        ("alert-silence", "silence"),
-        ("alert-bell", "bell"),
-    ]:
-        cmd = _build_hook_cmd(kind=kind, trigger=trigger, socket_path=socket_path)
-        await t.set_hook(pane, hook_name, cmd)
-    # Send shell-init AFTER hooks are installed so any pane activity it
-    # generates flows through the same monitoring pipeline as agent work.
+    # ensure_pane_log with a socket_path installs the combined log +
+    # activity-trigger pipe-pane. Must run BEFORE _normalise_pane_shell
+    # — the latter calls send_keys which calls ensure_pane_log() without
+    # a socket_path; idempotency would then short-circuit and we'd never
+    # install the trigger. Order matters.
+    await t.ensure_pane_log(pane, socket_path=socket_path)
     await _normalise_pane_shell(t, pane)

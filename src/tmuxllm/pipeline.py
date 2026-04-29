@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass, field
 
 from .classifier import DEFAULT_PATTERNS, classify_tier
-from .events import Event, Kind
+from .events import Event, Kind, Tier
 from .sensor import ActivityRateTracker, HookListener, Poller, RegexScanner
 from .state import AgentState
 from .tmux import TmuxClient, TmuxError
@@ -17,6 +17,15 @@ class PipelineRunner:
     pane: str
     state: AgentState
     socket_path: str
+    # Bound on bucket silence. Even with a perfectly idle pane (no output,
+    # no commands) the scan loop emits one HEARTBEAT every `heartbeat_s`,
+    # so the bucket gets at least one drip and the max_wait watchdog can
+    # tip. Defensive backstop against the bug class found in the wake-gate
+    # Task 4 stall (`docs/plans/2026-04-29-sensor-stall-investigation.md`).
+    # Default is generous (60s) — the heartbeat is a "nothing's happened"
+    # marker, not a primary drip source. Keep it well above max_wait_s
+    # so it doesn't dominate the trajectory in normal operation.
+    heartbeat_s: float = 60.0
     ready: asyncio.Event = field(init=False, default_factory=asyncio.Event)
     _stop: asyncio.Event = field(init=False, default_factory=asyncio.Event)
     _rate_tracker: ActivityRateTracker = field(init=False, default_factory=ActivityRateTracker)
@@ -50,7 +59,10 @@ class PipelineRunner:
             on_event=self._ingest_event,
         )
 
+        last_heartbeat = time.monotonic()
+
         async def scan_loop() -> None:
+            nonlocal last_heartbeat
             while not self._stop.is_set():
                 try:
                     await scanner.scan_once()
@@ -64,7 +76,23 @@ class PipelineRunner:
                     # the TaskGroup and tears everything down before the
                     # reasoner gets to synthesise its `done` (§8 risk #5).
                     pass
-                self.state.tick(time.monotonic())  # bucket max-wait watchdog
+                now_mono = time.monotonic()
+                # Heartbeat watchdog: ensure at least one drip per
+                # heartbeat_s reaches the bucket so max_wait can fire on a
+                # fully idle pane. Without this, a single missed event
+                # leaves the reasoner blocked indefinitely (cf. wake-gate
+                # Task 4 stall).
+                if now_mono - last_heartbeat >= self.heartbeat_s:
+                    self._ingest_event(
+                        Event(
+                            ts=time.time(),
+                            tier=Tier.LOW,
+                            kind=Kind.HEARTBEAT,
+                            payload={},
+                        )
+                    )
+                    last_heartbeat = now_mono
+                self.state.tick(now_mono)  # bucket max-wait watchdog
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=0.1)
                 except TimeoutError:

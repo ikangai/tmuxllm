@@ -39,6 +39,7 @@ where = ["src"]
 tmuxllm = [
     "AGENTS.md",
     "scripts/agent-trigger",
+    "scripts/pane-output-trigger",
     "profiles/*.yaml",
     # Skills tree: top-level + namespaced (system/author-skill, etc.) +
     # role-lens subdirs. The double-star globs catch any depth so adding
