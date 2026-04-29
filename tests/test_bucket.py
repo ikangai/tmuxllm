@@ -49,7 +49,9 @@ def test_leak_drains_level_linearly_over_time():
     b.drip(_d(5.0), now_mono=0.0)
     # 4s later: level drained 5 - 4*1 = 1; +1 drip = 2, well below cap.
     assert b.drip(_d(1.0), now_mono=4.0) is None
-    # 10s further idle fully drains the bucket; one drip resets first-nonempty.
+    # 10s further idle fully drains the bucket — but first_nonempty stays
+    # set (sticky-watchdog semantics), so this drip rides in the same
+    # accumulation window. max_wait_s=1e9 so the watchdog can't fire here.
     assert b.drip(_d(1.0), now_mono=14.0) is None
     # Big drip tips immediately.
     assert isinstance(b.drip(_d(20.0), now_mono=14.0), BucketRelease)
@@ -203,3 +205,88 @@ def test_drips_in_release_preserve_arrival_order():
     rel = b.force_release(_d(0.0, kind="pattern_match"), now_mono=1.0)
     arrived_kinds = [d.kind for d in rel.drips[:-1]]  # last one is the trigger
     assert arrived_kinds == kinds
+
+
+# --- Sticky watchdog: drips outlive level-decay-to-zero until a release ---
+#
+# Closes the escape-hatch gap: with leak_rate>0, a sub-capacity burst that
+# drains before max_wait_s used to leave the bucket *empty* (level=0,
+# first_nonempty=None, drips=[]) — at which point _check_tip's `level>0`
+# guard prevented the watchdog from firing forever. Single small commands
+# and slow trickles produced no LLM wake-up. The fix scopes the watchdog
+# clock and the drip list to "since last release", not "since level was
+# non-zero". Capacity tipping still uses level (untouched).
+
+
+def test_max_wait_fires_after_burst_fully_leaks():
+    """Single 5-weight burst with leak_rate=1.0 drains in 5s; watchdog at
+    max_wait_s=10s must still fire even though the level decayed to zero
+    halfway through. Pre-fix: bucket forgot the drip and never tipped."""
+    b = ShishiOdoshiBucket(capacity=10.0, leak_rate=1.0, max_wait_s=10.0)
+    b.drip(_d(5.0, kind="cmd_change", ts=0.0), now_mono=0.0)
+    # Mid-window: level fully drained, but the watchdog clock keeps running.
+    assert b.poll(now_mono=6.0) is None
+    # max_wait elapsed since first drip — fire.
+    rel = b.poll(now_mono=10.0)
+    assert isinstance(rel, BucketRelease)
+    assert rel.cause == "max_wait"
+    assert len(rel.drips) == 1
+    assert rel.drips[0].score == 5.0
+
+
+def test_slow_trickle_below_leak_rate_tips_on_max_wait():
+    """Sustained sub-leak drips never sum above the leak; the level pins
+    near zero. Pre-fix: each drip into a level-0 bucket reset
+    first_nonempty to *now*, so the watchdog clock kept restarting and
+    max_wait was unreachable. Post-fix: first_nonempty is sticky until
+    drain, so the watchdog reflects "any activity in this window"."""
+    b = ShishiOdoshiBucket(capacity=10.0, leak_rate=1.0, max_wait_s=5.0)
+    # Drips at t=0, 2, 4 — each fully leaks before the next arrives,
+    # so the level is zero at every observation point. None of these
+    # drips on their own crosses max_wait (4-0=4 < 5).
+    for t_s in (0.0, 2.0, 4.0):
+        assert b.drip(_d(0.1, kind="activity", ts=t_s), now_mono=t_s) is None
+    # Poll past max_wait_s after the FIRST drip. With sticky first_nonempty,
+    # the watchdog fires even though the level is currently zero.
+    rel = b.poll(now_mono=5.0)
+    assert isinstance(rel, BucketRelease)
+    assert rel.cause == "max_wait"
+    # All three drips ride out — the LLM sees the full trajectory of the
+    # window, not just whichever drip happened to be holding level above
+    # zero at the moment of poll.
+    assert len(rel.drips) == 3
+
+
+def test_drips_persist_across_leak_to_zero_until_release():
+    """Drip list scope is "since last drain", not "since level>0".
+    Verifies the public consequence: a release after a leak-to-zero
+    period contains drips from before the leak window."""
+    b = ShishiOdoshiBucket(capacity=10.0, leak_rate=1.0, max_wait_s=1e9)
+    b.drip(_d(2.0, kind="cmd_change", ts=0.0), now_mono=0.0)
+    # Confirm the level decayed to zero by t=3 (leak removes 3.0 from 2.0
+    # → clamped at 0); the drip must NOT be forgotten.
+    assert b.poll(now_mono=3.0) is None
+    # Big drip later tips on capacity. The release carries both drips.
+    rel = b.drip(_d(10.0, kind="alt_screen_change", ts=3.0), now_mono=3.0)
+    assert isinstance(rel, BucketRelease)
+    assert [d.kind for d in rel.drips] == ["cmd_change", "alt_screen_change"]
+
+
+def test_release_clears_first_nonempty_so_next_window_is_fresh():
+    """Drain (post-release) is the only reset point. After a max_wait
+    fire, the watchdog clock restarts only when the next drip lands —
+    not immediately. Without this, two consecutive max_wait fires could
+    happen back-to-back without any new activity."""
+    b = ShishiOdoshiBucket(capacity=100.0, leak_rate=0.0, max_wait_s=5.0)
+    b.drip(_d(1.0, kind="cmd_change", ts=0.0), now_mono=0.0)
+    rel = b.poll(now_mono=5.0)
+    assert rel is not None and rel.cause == "max_wait"
+    # No new drips, no further releases. first_nonempty was cleared by
+    # _drain; the watchdog has nothing to time.
+    assert b.poll(now_mono=10.0) is None
+    assert b.poll(now_mono=100.0) is None
+    # New drip starts a fresh window.
+    b.drip(_d(1.0, kind="cmd_change", ts=100.0), now_mono=100.0)
+    assert b.poll(now_mono=104.0) is None
+    rel2 = b.poll(now_mono=105.0)
+    assert rel2 is not None and rel2.cause == "max_wait"

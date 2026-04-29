@@ -25,13 +25,19 @@ class ShishiOdoshiBucket:
 
     Tipping conditions (all return a `BucketRelease`; `None` otherwise):
       - level reaches `capacity` → cause="capacity"
-      - level held non-zero for `max_wait_s` → cause="max_wait"
+      - any drip lands and `max_wait_s` elapses since the first drip of
+        this accumulation window → cause="max_wait"
       - `force_release` called externally → cause="priority"
 
-    Level decays at `leak_rate` units/second, so sustained low-rate drips
-    below the leak don't tip. When level decays back to zero, the drip
-    list also clears — drips from a long-past accumulation period don't
-    pile up forever.
+    Level decays at `leak_rate` units/second so sustained low-rate drips
+    below the leak don't accumulate enough to tip on capacity. The
+    watchdog clock and the drip list are scoped to "since last release",
+    not "since level>0" — a sub-capacity burst that fully leaks before
+    `max_wait_s` still fires the watchdog with the original drips, and
+    a slow trickle of below-leak-rate drips eventually fires too. Without
+    this, single small commands and slow trickles produced no LLM
+    wake-up at all (see `docs/plans/2026-04-29-bucket-as-wake-gate.md`
+    follow-ups).
     """
 
     capacity: float = 10.0
@@ -45,10 +51,13 @@ class ShishiOdoshiBucket:
     def drip(self, drip: Drip, now_mono: float) -> BucketRelease | None:
         """Add a Drip; return BucketRelease iff this drip tipped the bucket."""
         self._leak_to(now_mono)
-        was_empty = self._level <= 0.0
         self._level += drip.score
         self._drips.append(drip)
-        if was_empty and self._level > 0.0:
+        # First drip of a fresh accumulation window (post-drain or post-init)
+        # starts the watchdog clock. Subsequent drips inherit it — even if
+        # the level decayed to zero between them, this is one window from
+        # the bucket's perspective until the next release.
+        if self._first_nonempty_mono is None:
             self._first_nonempty_mono = now_mono
         return self._check_tip(now_mono)
 
@@ -81,10 +90,12 @@ class ShishiOdoshiBucket:
         if self._level >= self.capacity:
             cause = "capacity"
         elif (
-            self._level > 0.0
-            and self._first_nonempty_mono is not None
+            self._first_nonempty_mono is not None
             and (now_mono - self._first_nonempty_mono) >= self.max_wait_s
         ):
+            # Any drip in this window arms the watchdog. Level may have
+            # decayed back to zero — we still fire so single small bursts
+            # and slow trickles produce a wake-up.
             cause = "max_wait"
         if cause is None:
             return None
@@ -110,11 +121,10 @@ class ShishiOdoshiBucket:
         dt = now_mono - self._last_leak_mono
         if dt > 0 and self._level > 0:
             self._level = max(0.0, self._level - self.leak_rate * dt)
-            if self._level <= 0.0:
-                # Drips from a fully-leaked accumulation period are no
-                # longer relevant — the next drip starts a fresh period.
-                self._first_nonempty_mono = None
-                self._drips.clear()
+        # Note: _first_nonempty_mono and _drips intentionally NOT cleared
+        # when level reaches zero. The watchdog clock and the trajectory
+        # are window-scoped (since last release), not level-scoped — see
+        # the class docstring. _drain is the sole reset point.
         self._last_leak_mono = now_mono
 
 
