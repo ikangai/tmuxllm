@@ -42,7 +42,7 @@ class ShishiOdoshiBucket:
 
     capacity: float = 10.0
     leak_rate: float = 1.0
-    max_wait_s: float = 60.0
+    max_wait_s: float = 30.0
     _level: float = 0.0
     _drips: list[Drip] = field(default_factory=list)
     _first_nonempty_mono: float | None = None
