@@ -83,21 +83,6 @@ def test_bucket_release_serialises_to_dict_for_payload():
     assert set(d["drips"][0].keys()) == {"ts", "score", "kind", "payload"}
 
 
-def test_bucket_release_accepts_bootstrap_cause():
-    """The wake-gate design (`docs/plans/2026-04-29-bucket-as-wake-gate.md`)
-    adds a fourth `cause` literal: "bootstrap". Empty drips, zero weight —
-    emitted by `agent.run_agent` before reason_loop starts so the first
-    wait_for_release call isn't deadlocked."""
-    rel = BucketRelease(cause="bootstrap", drips=(), total_weight=0.0)
-    assert rel.cause == "bootstrap"
-    assert rel.drips == ()
-    assert rel.total_weight == 0.0
-    d = rel.to_dict()
-    assert d["cause"] == "bootstrap"
-    assert d["drips"] == []
-    assert d["total_weight"] == 0.0
-
-
 def test_bucket_release_to_dict_preserves_drip_payload_keys():
     """Drip.payload may carry arbitrary diagnostic keys (priority pattern
     name, command transitions). Serialisation must not drop or rename

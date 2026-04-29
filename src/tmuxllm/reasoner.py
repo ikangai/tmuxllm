@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import ClassVar
 
-from .gates import wait_for_release
+from .gates import wait_for_settling
 from .llm import LLMCallRecord, LLMCallSink, LLMStream, ToolCall, UsageStats
 from .state import AgentState
 from .tools import TOOL_SCHEMAS
@@ -370,25 +370,32 @@ class Reasoner:
         on_decision: Callable[[Decision], Awaitable[None] | None],
         terminate_on_done: bool = True,
     ) -> None:
-        """Loop: wait for bucket release → reason → dispatch → repeat.
+        """Loop: wait for settling → reason → dispatch → repeat.
 
         Returns when a `done` decision is dispatched (if terminate_on_done).
         An `observe` or `wait` decision does NOT terminate — both fall
-        through to the next `wait_for_release` call. A cancelled cycle
-        (None decision) also restarts from the gate.
+        through to the next settling wait. A cancelled cycle (None
+        decision) also restarts from the gate.
 
         PANE_DEAD exit: if `state.pane_dead` is set (Sensor observed the
         pane die; design §8 known risk #5), this method synthesises a
         terminal `done(exit_status="error")` decision and returns
         unconditionally — there is nothing left to drive.
 
-        Wake gate: `wait_for_release` (see `gates.py` and
-        `docs/plans/2026-04-29-bucket-as-wake-gate.md`). The bucket's
-        capacity / max_wait_s / priority paths control how often this
-        loop runs — there is no settling-window timeout fallback.
+        Wake gate: `wait_for_settling` — wakes after `settling_window_s`
+        of pane silence OR on a priority signal. Time-driven; the bucket
+        accumulates drips alongside but does not gate the reasoner. The
+        `wait_for_release`/sticky-watchdog wake-gate experiment
+        (`docs/plans/2026-04-29-bucket-as-wake-gate.md`) was reverted
+        after autoresearch showed <7 % call-count headroom and prompt
+        caching weakened the cost-pressure case.
         """
         while True:
-            await wait_for_release(self.state)
+            await wait_for_settling(
+                self.state.interrupt,
+                self.settling_window_s,
+                priority=self.state.priority,
+            )
             # Check after the wake gate, before the LLM call. If the
             # pane died during the wait, short-circuit the LLM round-
             # trip (and its subsequent send_text → dead-pane TmuxError
@@ -412,22 +419,29 @@ class Reasoner:
             decision = await self.reason_once_cancellable()
             if decision is None:
                 # Cycle was cancelled mid-LLM-call by a fresher epoch.
-                # The release for that new tip is in `last_release` and
-                # MUST stay there so the next iteration's wait_for_release
-                # returns immediately and we re-reason on the new state.
+                # The settling gate will return immediately next iteration
+                # because the interrupt is already armed by _tip.
                 continue
-            # Defensive consume: build_rich_payload consumes inside its
-            # body, but stub payloads in tests bypass that path. An
-            # unconsumed release would make wait_for_release return
-            # immediately on the next iteration, causing the loop to
-            # spin. Idempotent — a second consume returns None.
+            # Drain any pending release so the trajectory rides in exactly
+            # one payload. build_rich_payload consumes inside its body,
+            # but stub payloads in tests bypass that path. Idempotent —
+            # a second consume returns None.
             self.state.consume_release()
             result = on_decision(decision)
             if inspect.isawaitable(result):
                 await result
-            # `wait` tool no longer needs a special-case: the next loop
-            # iteration calls wait_for_release, which already blocks
-            # until something interesting happens (bucket tip, priority,
-            # max_wait watchdog). Same for `observe` — both fall through.
+            if decision.tool_call.name == "wait":
+                # Suspend until a HIGH event lands rather than spinning the
+                # reasoner every settling window. Without this, `wait` is a
+                # near-no-op and the model gets re-prompted ~3×/s on silent
+                # long-running commands, leading to impatient SIGINTs. Cap
+                # with a safety timeout so a missed event can't deadlock.
+                try:
+                    await asyncio.wait_for(self.state.interrupt.wait(), timeout=10.0)
+                except TimeoutError:
+                    pass
+                continue
+            if decision.tool_call.name == "observe":
+                continue
             if terminate_on_done and decision.tool_call.name == "done":
                 return

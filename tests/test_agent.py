@@ -136,16 +136,6 @@ def test_default_system_prompt_describes_bucket_release():
     assert "alongside" in prompt or "current_observation" in prompt
 
 
-def test_default_system_prompt_mentions_bootstrap_cause():
-    """The cold-start `bucket_release.cause="bootstrap"` (empty drips,
-    fresh agent) needs explicit documentation — otherwise the LLM treats
-    the empty trajectory as suspicious noise on its first decision. See
-    `docs/plans/2026-04-29-bucket-as-wake-gate.md` Task 3."""
-    prompt = _DEFAULT_SYSTEM_PROMPT.lower()
-    assert "bootstrap" in prompt
-    assert "fresh" in prompt or "cold-start" in prompt or "cold start" in prompt
-
-
 def test_default_system_prompt_requires_planning_before_action():
     """Premature surrender (calling `done(failure)` after one `which X`
     check on an unknown tool) is a recurring failure mode. The default

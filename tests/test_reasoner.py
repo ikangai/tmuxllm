@@ -383,16 +383,13 @@ async def test_reason_loop_priority_bypasses_settling_window():
     )
 
 
-async def test_reason_loop_blocks_when_no_release_is_pending():
-    """Under the wake-gate design (`wait_for_release`), the reason_loop
-    blocks indefinitely when nothing has tipped the bucket — there is no
-    settling-window timeout fallback. Replaces the old
-    `test_reason_loop_no_priority_waits_full_settling` (which verified
-    the settling-window timeout that the new design removes)."""
+async def test_reason_loop_advances_after_settling_window():
+    """With no priority signal and no interrupt firing, the settling
+    window times out and the reasoner runs one cycle. Tiny window keeps
+    the test fast."""
     llm = FakeLLM(
         responses=[FakeToolCall(name="done", args={"summary": "ok", "exit_status": "success"})]
     )
-    # Default-capacity bucket; no events pushed → never tips.
     state = AgentState()
 
     r = Reasoner(
@@ -400,30 +397,32 @@ async def test_reason_loop_blocks_when_no_release_is_pending():
         state=state,
         build_payload=stub_payload,
         system_prompt="",
+        settling_window_s=0.01,
     )
 
-    # Loop should never reach the LLM call — wait_for_release blocks forever.
-    try:
-        await asyncio.wait_for(
-            r.reason_loop(on_decision=lambda _d: None, terminate_on_done=True),
-            timeout=0.2,
-        )
-        raise AssertionError("reason_loop completed; expected to block on wait_for_release")
-    except TimeoutError:
-        pass
+    await asyncio.wait_for(
+        r.reason_loop(on_decision=lambda _d: None, terminate_on_done=True),
+        timeout=1.0,
+    )
 
 
 async def test_reason_loop_advances_on_first_tip():
-    """The complement: with a small bucket where a single push tips, the
-    loop reaches the LLM call quickly. Confirms the gate isn't over-
-    blocking after the design change."""
+    """A small bucket where a single push tips it advances the loop
+    quickly via the interrupt that `_tip` raises — the settling window
+    never has to time out."""
     llm = FakeLLM(
         responses=[FakeToolCall(name="done", args={"summary": "ok", "exit_status": "success"})]
     )
     state = _make_state()  # capacity=0.5 → single push tips
     state.push(Event(ts=0, tier=Tier.LOW, kind=Kind.PROMPT_READY, payload={}))
 
-    r = Reasoner(llm=llm, state=state, build_payload=stub_payload, system_prompt="")
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.01,
+    )
     await asyncio.wait_for(
         r.reason_loop(on_decision=lambda _d: None, terminate_on_done=True),
         timeout=1.0,
@@ -698,26 +697,27 @@ async def test_reason_loop_pane_dead_termination_survives_log_eviction():
 
 async def test_reason_loop_pane_dead_skips_llm_call():
     """PANE_DEAD must short-circuit to `done(error)` without an LLM call.
-    Under the wake-gate design, the pane_dead check sits AFTER the gate
-    (was: after settling); the gate returns on the PANE_DEAD-triggered
-    release, the check fires, and the LLM is bypassed.
+    The pane_dead check sits after `wait_for_settling`; PANE_DEAD's
+    `force_release` raises the interrupt, settling returns, the check
+    fires, and the LLM is bypassed.
 
     Verifies the LLM is never called by using FakeLLM(responses=[]) —
-    any attempted call raises "FakeLLM exhausted." Renamed from
-    `test_reason_loop_pane_dead_arriving_during_settling_skips_llm_call`
-    since there's no settling window any more — the relevant race is
-    "PANE_DEAD lands while the loop was blocked in wait_for_release."
+    any attempted call raises "FakeLLM exhausted."
     """
     # FakeLLM with zero responses — calling it raises "exhausted."
     llm = FakeLLM(responses=[])
-    # Default-capacity state so no priming event tips the bucket; the
-    # gate blocks until PANE_DEAD lands.
     state = AgentState()
     decisions: list = []
-    r = Reasoner(llm=llm, state=state, build_payload=stub_payload, system_prompt="")
+    r = Reasoner(
+        llm=llm,
+        state=state,
+        build_payload=stub_payload,
+        system_prompt="",
+        settling_window_s=0.5,
+    )
 
     async def fire_pane_dead_after_delay():
-        # Wait long enough that the loop is parked in wait_for_release.
+        # Wait long enough that the loop is parked in wait_for_settling.
         await asyncio.sleep(0.05)
         state.push(Event(ts=0, tier=Tier.LOW, kind=Kind.PANE_DEAD, payload={}))
 

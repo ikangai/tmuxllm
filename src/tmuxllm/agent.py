@@ -9,7 +9,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .bucket import BucketRelease
 from .compactor import BackgroundCompactor, Summariser, make_haiku_summariser
 from .dispatcher import Dispatcher, DispatchResult, TmuxPaneExecutor
 from .gates import wait_for_settling
@@ -64,13 +63,11 @@ _DEFAULT_SYSTEM_PROMPT = (
     "A `bucket_release` field on the payload carries the trajectory of what "
     "happened since the last wake — the structured drips (event kinds + "
     "payloads + scores) that accumulated to tip the bucket, plus a `cause` "
-    '("capacity" / "max_wait" / "priority" / "bootstrap"). Read it '
-    "alongside `current_observation` (which is the ground-truth snapshot): "
-    "the snapshot tells you where things are now, the release tells you what "
-    'got you there in arrival order. `cause="bootstrap"` with empty drips '
-    "is the cold-start signal — fresh agent, no prior events, decide based "
-    "on the goal and initial pane snapshot. The field is omitted when no "
-    "new release is available (re-wakes inside one cycle)."
+    '("capacity" / "max_wait" / "priority"). Read it alongside '
+    "`current_observation` (which is the ground-truth snapshot): the snapshot "
+    "tells you where things are now, the release tells you what got you "
+    "there in arrival order. The field is omitted when no new release is "
+    "available (re-wakes inside one cycle, or no drip activity yet)."
     " "
     "Before acting on a non-trivial goal, plan: decompose into ordered steps "
     "and identify unknowns — tools, services, or concepts the goal mentions "
@@ -335,13 +332,6 @@ async def run_agent(cfg: AgentConfig) -> AgentResult:
             tg.create_task(compactor.run())
             try:
                 await pipeline.ready.wait()
-                # Bootstrap synthetic release: without this, wait_for_release
-                # blocks forever at cold start because the bucket has nothing
-                # to tip. The reasoner sees `bucket_release.cause="bootstrap"`
-                # in its first payload — an LLM-friendly "fresh start, no
-                # prior events" signal. See `docs/plans/2026-04-29-bucket-as-
-                # wake-gate.md` Task 3.
-                state._tip(BucketRelease(cause="bootstrap", drips=(), total_weight=0.0))
                 await reasoner.reason_loop(on_decision=handle, terminate_on_done=True)
             finally:
                 pipeline.stop()
