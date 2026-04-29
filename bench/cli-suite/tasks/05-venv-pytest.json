@@ -1,0 +1,7 @@
+{
+  "id": "05-venv-pytest",
+  "tier": 2,
+  "goal": "Create a Python virtual environment at /tmp/cli-bench-out/.venv5, install the `pytest` package into it, then run that venv's pytest with --version flag and write JUST the version string (e.g. `pytest 8.0.0`) to /tmp/cli-bench-out/05-pytest-version.txt. Use python3. Then run `done`.",
+  "setup_sh": "rm -rf /tmp/cli-bench-out && mkdir -p /tmp/cli-bench-out",
+  "verify_sh": "grep -E '^pytest [0-9]' /tmp/cli-bench-out/05-pytest-version.txt >/dev/null"
+}

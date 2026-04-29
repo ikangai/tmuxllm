@@ -1,0 +1,7 @@
+{
+  "id": "06-sleep-then-print",
+  "tier": 2,
+  "goal": "Run a single shell command that sleeps for exactly 6 seconds and then prints `MARKER_DONE` to stdout, redirecting that output to /tmp/cli-bench-out/06-marker.txt. The command line must include both the sleep and the redirected echo as a single line. Then run `done`.",
+  "setup_sh": "rm -rf /tmp/cli-bench-out && mkdir -p /tmp/cli-bench-out",
+  "verify_sh": "[ \"$(cat /tmp/cli-bench-out/06-marker.txt 2>/dev/null | tr -d '[:space:]')\" = \"MARKER_DONE\" ]"
+}

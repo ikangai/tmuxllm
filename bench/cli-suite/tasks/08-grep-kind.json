@@ -1,0 +1,7 @@
+{
+  "id": "08-grep-kind",
+  "tier": 3,
+  "goal": "Use grep to count the number of lines in the file /tmp/cli-bench-fixture/sample-code.py that contain the literal string `Kind.` (note the trailing dot — only count lines that include `Kind.X` references, not the class definition line). Write JUST that count (a single integer, nothing else) to /tmp/cli-bench-out/08-kind-count.txt. The expected count is 6. Then run `done`.",
+  "setup_sh": "rm -rf /tmp/cli-bench-fixture /tmp/cli-bench-out && mkdir -p /tmp/cli-bench-fixture /tmp/cli-bench-out && printf '%s\\n' 'from enum import Enum' '' 'class Kind(Enum):' '    A = \"a\"' '    B = \"b\"' '' 'def use_a():' '    return Kind.A' '' 'def use_b():' '    return Kind.B' '' 'if Kind.A:' '    print(Kind.B)' 'pairs = [Kind.A, Kind.B]' 'check = Kind.A == Kind.B' > /tmp/cli-bench-fixture/sample-code.py",
+  "verify_sh": "[ \"$(cat /tmp/cli-bench-out/08-kind-count.txt 2>/dev/null | tr -d '[:space:]')\" = \"6\" ]"
+}

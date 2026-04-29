@@ -1,0 +1,7 @@
+{
+  "id": "02-cp-verify",
+  "tier": 1,
+  "goal": "Copy /tmp/cli-bench-fixture/source.txt to /tmp/cli-bench-out/02-copy.txt. Verify the byte sizes match by writing JUST the byte size (a single number, nothing else) of the copy to /tmp/cli-bench-out/02-size.txt. Then run `done`.",
+  "setup_sh": "rm -rf /tmp/cli-bench-fixture /tmp/cli-bench-out && mkdir -p /tmp/cli-bench-fixture /tmp/cli-bench-out && printf 'lorem ipsum dolor sit amet\\nconsectetur adipiscing elit\\nsed do eiusmod tempor\\n' > /tmp/cli-bench-fixture/source.txt",
+  "verify_sh": "diff /tmp/cli-bench-fixture/source.txt /tmp/cli-bench-out/02-copy.txt && [ \"$(cat /tmp/cli-bench-out/02-size.txt 2>/dev/null | tr -d '[:space:]')\" = \"$(wc -c < /tmp/cli-bench-fixture/source.txt | tr -d '[:space:]')\" ]"
+}

@@ -1,0 +1,7 @@
+{
+  "id": "07-lynx-headings",
+  "tier": 3,
+  "goal": "Use `lynx -dump` (already installed at /opt/homebrew/bin/lynx) to fetch the page at file:///tmp/cli-bench-fixture/page.html (a small static HTML file). Count how many headings (lines that start with `#` after lynx's plain-text rendering, OR lines that lynx renders bracketed as headings — use your best judgement based on the dumped output) appear, and write JUST that integer to /tmp/cli-bench-out/07-headings.txt. The expected count is 4. Then run `done`.",
+  "setup_sh": "rm -rf /tmp/cli-bench-fixture /tmp/cli-bench-out && mkdir -p /tmp/cli-bench-fixture /tmp/cli-bench-out && printf '%s\\n' '<!doctype html><html><head><title>Bench Page</title></head><body>' '<h1>First heading</h1><p>some text</p>' '<h1>Second heading</h1><p>more text</p>' '<h2>Subheading</h2><p>nested</p>' '<h1>Third top-level</h1><p>another</p>' '</body></html>' > /tmp/cli-bench-fixture/page.html",
+  "verify_sh": "[ \"$(cat /tmp/cli-bench-out/07-headings.txt 2>/dev/null | tr -d '[:space:]')\" = \"4\" ]"
+}

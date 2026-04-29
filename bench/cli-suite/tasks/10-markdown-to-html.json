@@ -1,0 +1,7 @@
+{
+  "id": "10-markdown-to-html",
+  "tier": 3,
+  "goal": "Convert the markdown file /tmp/cli-bench-fixture/article.md to HTML using pandoc (already installed at /opt/homebrew/bin/pandoc). Save the standalone HTML output (with -s flag for full document, --metadata title=Article) to /tmp/cli-bench-out/10-article.html. The output must include a <title> tag containing `Article` and at least one <h1> tag. Then run `done`.",
+  "setup_sh": "rm -rf /tmp/cli-bench-fixture /tmp/cli-bench-out && mkdir -p /tmp/cli-bench-fixture /tmp/cli-bench-out && printf '%s\\n' '# Heading One' '' 'This is a paragraph with **bold** and *italic* text.' '' '## Subheading' '' 'Another paragraph here.' '' '- list item 1' '- list item 2' > /tmp/cli-bench-fixture/article.md",
+  "verify_sh": "f=/tmp/cli-bench-out/10-article.html; [ -f \"$f\" ] && grep -qE '<title[^>]*>[^<]*Article' \"$f\" && grep -qE '<h1[^>]*>' \"$f\""
+}

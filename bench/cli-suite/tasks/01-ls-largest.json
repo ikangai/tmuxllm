@@ -1,0 +1,7 @@
+{
+  "id": "01-ls-largest",
+  "tier": 1,
+  "goal": "List files in /tmp/cli-bench-fixture (the directory has been pre-populated). Find the file with the largest size and write JUST that filename (no path, no size, no extra text) to /tmp/cli-bench-out/01-answer.txt. Then run `done` to finish.",
+  "setup_sh": "rm -rf /tmp/cli-bench-fixture /tmp/cli-bench-out && mkdir -p /tmp/cli-bench-fixture /tmp/cli-bench-out && head -c 100 /dev/urandom > /tmp/cli-bench-fixture/small.bin && head -c 5000 /dev/urandom > /tmp/cli-bench-fixture/medium.bin && head -c 50000 /dev/urandom > /tmp/cli-bench-fixture/biggest.bin && head -c 200 /dev/urandom > /tmp/cli-bench-fixture/tiny.bin",
+  "verify_sh": "[ \"$(cat /tmp/cli-bench-out/01-answer.txt 2>/dev/null)\" = \"biggest.bin\" ]"
+}

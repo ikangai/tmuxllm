@@ -1,0 +1,7 @@
+{
+  "id": "04-top-cpu",
+  "tier": 2,
+  "goal": "Run `top -l 1 -o cpu -n 5` (one-shot top sample on macOS, sorted by cpu, 5 entries) and write JUST the count of process lines you can extract from the output to /tmp/cli-bench-out/04-process-count.txt. The count must be a single integer, nothing else. Then run `done`.",
+  "setup_sh": "rm -rf /tmp/cli-bench-out && mkdir -p /tmp/cli-bench-out",
+  "verify_sh": "v=\"$(cat /tmp/cli-bench-out/04-process-count.txt 2>/dev/null | tr -d '[:space:]')\"; [ -n \"$v\" ] && [ \"$v\" -ge 1 ] && [ \"$v\" -le 20 ]"
+}

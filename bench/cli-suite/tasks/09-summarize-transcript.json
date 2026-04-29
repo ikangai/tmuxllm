@@ -1,0 +1,7 @@
+{
+  "id": "09-summarize-transcript",
+  "tier": 3,
+  "goal": "Read the YouTube transcript at /tmp/cli-bench-fixture/transcript.txt (about 7000 words about Stewart Brand and the Whole Earth Catalog). Write a summary of 80-200 words to /tmp/cli-bench-out/09-summary.txt. The summary must mention `Stewart Brand` AND at least one of: `Whole Earth Catalog`, `Long Now`, `tools`. Then run `done`.",
+  "setup_sh": "rm -rf /tmp/cli-bench-fixture /tmp/cli-bench-out && mkdir -p /tmp/cli-bench-fixture /tmp/cli-bench-out && cp /Users/martintreiber/Documents/Development/tmux/bench/cli-suite/fixtures/stewart_brand_transcript.txt /tmp/cli-bench-fixture/transcript.txt",
+  "verify_sh": "f=/tmp/cli-bench-out/09-summary.txt; [ -f \"$f\" ] && words=$(wc -w < \"$f\" | tr -d '[:space:]') && [ \"$words\" -ge 80 ] && [ \"$words\" -le 250 ] && grep -q 'Stewart Brand' \"$f\" && grep -qE 'Whole Earth Catalog|Long Now|tools' \"$f\""
+}

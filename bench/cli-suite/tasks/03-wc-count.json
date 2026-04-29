@@ -1,0 +1,7 @@
+{
+  "id": "03-wc-count",
+  "tier": 1,
+  "goal": "Count the number of lines in /tmp/cli-bench-fixture/poem.txt and write JUST that number (nothing else) to /tmp/cli-bench-out/03-lines.txt. Then run `done`.",
+  "setup_sh": "rm -rf /tmp/cli-bench-fixture /tmp/cli-bench-out && mkdir -p /tmp/cli-bench-fixture /tmp/cli-bench-out && printf 'one\\ntwo\\nthree\\nfour\\nfive\\nsix\\nseven\\n' > /tmp/cli-bench-fixture/poem.txt",
+  "verify_sh": "[ \"$(cat /tmp/cli-bench-out/03-lines.txt 2>/dev/null | tr -d '[:space:]')\" = \"7\" ]"
+}
