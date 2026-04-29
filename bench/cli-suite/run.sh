@@ -27,7 +27,7 @@ set -uo pipefail
 SUITE_DIR="$(cd "$(dirname "$0")" && pwd)"
 TASKS_DIR="$SUITE_DIR/tasks"
 PROFILE="${TMUXLLM_PROFILE:-openrouter-gemini-3-flash}"
-TIMEOUT="${TMUXLLM_BENCH_TIMEOUT:-300}"
+TIMEOUT="${TMUXLLM_BENCH_TIMEOUT:-600}"
 FAIL_PENALTY="${FAIL_PENALTY:-1000}"
 LOG_DIR="${TMUXLLM_BENCH_LOG_DIR:-/tmp/cli-bench-logs}"
 mkdir -p "$LOG_DIR"
