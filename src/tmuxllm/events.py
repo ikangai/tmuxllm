@@ -24,10 +24,6 @@ class Kind(Enum):
     # 100ms scan. Carries `chars_delta` so the bucket can later use this as
     # a real content-weight signal (instead of fixed per-Kind baselines).
     CONTENT_CHANGED = "content_changed"
-    # Synthetic drip from the pipeline scan loop — guarantees the bucket
-    # gets at least one drip per heartbeat-interval, so a totally silent
-    # pane still produces a max_wait release within bounded time.
-    HEARTBEAT = "heartbeat"
 
 
 @dataclass

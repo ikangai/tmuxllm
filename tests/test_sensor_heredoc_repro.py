@@ -24,8 +24,6 @@ Post-fix:
   - `RegexScanner` hashes pane content and emits `CONTENT_CHANGED` when
     visible text changes between scans without a curated pattern hit
     — covers the residual cases pipe-pane misses.
-  - `PipelineRunner.scan_loop` emits `HEARTBEAT` every `heartbeat_s`
-    so a totally idle pane still drips into the bucket.
 
 This test asserts ≥1 event reaches `state.on_push` after a heredoc +
 `python3` dispatch. Pre-fix it was 0; post-fix the bucket sees the
