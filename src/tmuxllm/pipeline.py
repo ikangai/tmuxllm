@@ -25,7 +25,7 @@ class PipelineRunner:
     # Default is generous (60s) — the heartbeat is a "nothing's happened"
     # marker, not a primary drip source. Keep it well above max_wait_s
     # so it doesn't dominate the trajectory in normal operation.
-    heartbeat_s: float = 60.0
+    heartbeat_s: float = 180.0
     ready: asyncio.Event = field(init=False, default_factory=asyncio.Event)
     _stop: asyncio.Event = field(init=False, default_factory=asyncio.Event)
     _rate_tracker: ActivityRateTracker = field(init=False, default_factory=ActivityRateTracker)

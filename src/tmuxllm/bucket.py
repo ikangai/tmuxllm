@@ -114,12 +114,12 @@ _KIND_BASELINE: dict[Kind, float] = {
     # from pipe-pane); same baseline, but carries `chars_delta` for the
     # eventual content_weight channel (deferred plan).
     Kind.CONTENT_CHANGED: 0.1,
-    # HEARTBEAT — small enough not to tip on its own. Its job is to keep
-    # `_first_nonempty_mono` ticking on a totally silent pane so the
-    # max_wait watchdog still fires within `heartbeat_s + max_wait_s`.
-    # If a real event lands first, this drip rides along in the release;
-    # the LLM treats it as a "nothing-much-happened" marker.
-    Kind.HEARTBEAT: 0.1,
+    # HEARTBEAT — pure timestamp signal, zero weight contribution. Its
+    # only job is to keep `_first_nonempty_mono` ticking on a totally
+    # silent pane so the max_wait watchdog still fires within
+    # `heartbeat_s + max_wait_s`. Weight=0 prevents heartbeats from
+    # contributing to capacity-tip pressure during reactive sequences.
+    Kind.HEARTBEAT: 0.0,
     # PANE_DEAD intentionally absent — handled via the priority path,
     # never via routine baseline accumulation.
 }
