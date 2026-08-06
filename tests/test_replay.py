@@ -346,7 +346,12 @@ async def test_run_agent_writes_session_log(short_tmp, tmux_server, pane_id, mon
     from tmuxllm.providers import list_bundled_profiles
 
     # Build a profile path that exists in the repo's bundled profiles.
-    profile_name = next(iter(list_bundled_profiles()))
+    # Deterministic litellm-backed profile. The first bundled profile sorts
+    # to claude-cli-sonnet, whose transport spawns the real `claude` binary
+    # and bypasses the LiteLLMClient stub — a real LLM call where claude is
+    # installed, FileNotFoundError where it isn't (CI).
+    profile_name = "claude-opus"
+    assert profile_name in list_bundled_profiles()
 
     # Stub LiteLLMClient so the test doesn't need an API key: patched-
     # LiteLLMClient immediately yields a `done` tool-call, making run_agent
@@ -405,7 +410,12 @@ async def test_run_agent_session_log_enabled_false_disables_logging(
     from tmuxllm.agent import AgentConfig, run_agent
     from tmuxllm.providers import list_bundled_profiles
 
-    profile_name = next(iter(list_bundled_profiles()))
+    # Deterministic litellm-backed profile. The first bundled profile sorts
+    # to claude-cli-sonnet, whose transport spawns the real `claude` binary
+    # and bypasses the LiteLLMClient stub — a real LLM call where claude is
+    # installed, FileNotFoundError where it isn't (CI).
+    profile_name = "claude-opus"
+    assert profile_name in list_bundled_profiles()
 
     from tmuxllm import agent as agent_mod
 
@@ -450,7 +460,12 @@ async def test_run_agent_default_log_path_respects_xdg_state_home(
     from tmuxllm.agent import AgentConfig, run_agent
     from tmuxllm.providers import list_bundled_profiles
 
-    profile_name = next(iter(list_bundled_profiles()))
+    # Deterministic litellm-backed profile. The first bundled profile sorts
+    # to claude-cli-sonnet, whose transport spawns the real `claude` binary
+    # and bypasses the LiteLLMClient stub — a real LLM call where claude is
+    # installed, FileNotFoundError where it isn't (CI).
+    profile_name = "claude-opus"
+    assert profile_name in list_bundled_profiles()
 
     xdg_state = short_tmp / "xdg_state"
     monkeypatch.setenv("XDG_STATE_HOME", str(xdg_state))
