@@ -17,3 +17,9 @@ build/
 !.claude/skills/
 autoresearch-results.tsv
 .env
+# Local scratch/session artifacts — agent diaries and dated debug/fix
+# session dirs. Root-anchored so a future src-level dir named e.g.
+# `debug/` isn't silently hidden.
+/.dev-diary/
+/debug/
+/fix/

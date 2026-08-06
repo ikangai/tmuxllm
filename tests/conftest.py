@@ -1,13 +1,44 @@
 import contextlib
 import os
 import shutil
+import stat
 import subprocess
+import sysconfig
 import time
 import uuid
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _unhide_site_pth() -> Iterator[None]:
+    """Self-heal macOS UF_HIDDEN on site-packages .pth files, per test.
+
+    Python 3.14's site.addpackage() silently skips .pth files carrying the
+    hidden attribute (UF_HIDDEN on macOS). Booting the real `claude` TUI
+    with this repo as cwd (tests/test_capture_fidelity_claude.py) triggers
+    macOS provenance stamping that re-hides the venv's .pth files — so the
+    flag reappears MID-SUITE, and every subprocess-based test that runs
+    after the capture-fidelity module (`python -m tmuxllm...`) fails with
+    ModuleNotFoundError while in-process imports stay green via pytest's
+    pythonpath override. First diagnosed 2026-04-27 (fixed with a one-shot
+    chflags), root-caused to the claude boot 2026-08-06. Per-test (not
+    configure-time) because the re-flagging happens during the run.
+    """
+    if hasattr(stat, "UF_HIDDEN"):
+        for pth in Path(sysconfig.get_paths()["purelib"]).glob("*.pth"):
+            flags = getattr(pth.stat(), "st_flags", 0)
+            if flags & stat.UF_HIDDEN:
+                os.chflags(pth, flags & ~stat.UF_HIDDEN)
+                warnings.warn(
+                    f"cleared UF_HIDDEN from {pth} — editable install was "
+                    "invisible to subprocesses (see this fixture's docstring)",
+                    stacklevel=1,
+                )
+    yield
 
 
 @pytest.fixture
