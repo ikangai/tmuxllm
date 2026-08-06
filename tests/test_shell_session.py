@@ -5,6 +5,7 @@ pattern-matching machinery to other models so they don't have to reinvent
 "is this command done?" themselves. ShellSession is the async Python API
 behind that exposure; the MCP server (mcp_server.py) is a thin wrapper.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -65,7 +66,9 @@ async def test_shell_run_preserves_stdout_even_on_timeout(short_tmp):
     try:
         # Print, then sleep — the print must appear before timeout kicks in.
         result = await session.run(
-            "echo preamble; sleep 5", timeout_s=0.8, settle_ms=200,
+            "echo preamble; sleep 5",
+            timeout_s=0.8,
+            settle_ms=200,
         )
         assert result.status == "timeout"
         assert "preamble" in result.stdout
@@ -141,8 +144,12 @@ async def test_shell_close_tears_down_tmux_server(short_tmp):
 
     # Sanity: server is alive while session is open.
     proc = await asyncio.create_subprocess_exec(
-        "tmux", "-L", socket_name, "list-sessions",
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        "tmux",
+        "-L",
+        socket_name,
+        "list-sessions",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
     )
     await proc.wait()
     assert proc.returncode == 0
@@ -151,8 +158,12 @@ async def test_shell_close_tears_down_tmux_server(short_tmp):
 
     # After close, list-sessions must fail (server gone or socket unlinked).
     proc = await asyncio.create_subprocess_exec(
-        "tmux", "-L", socket_name, "list-sessions",
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        "tmux",
+        "-L",
+        socket_name,
+        "list-sessions",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
     )
     await proc.wait()
     assert proc.returncode != 0

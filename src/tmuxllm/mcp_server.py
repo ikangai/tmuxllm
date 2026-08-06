@@ -17,6 +17,7 @@ registry keyed by UUID. Each session owns its own dedicated tmux server
 one session at the start of a task and closes it at the end; opening
 multiple in parallel is supported for concurrent command execution.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -46,7 +47,8 @@ def _teardown_tmux_sync(tmux_socket: str) -> None:
     subprocess.run(  # noqa: S603
         ["tmux", "-L", tmux_socket, "kill-server"],  # noqa: S607
         check=False,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     sock_path = Path(f"/tmp/tmux-{os.getuid()}/{tmux_socket}")  # noqa: S108
     try:
@@ -181,7 +183,8 @@ async def shell_send_signal(session_id: str, signal: str) -> dict[str, bool]:
 
 @mcp.tool()
 async def shell_observe(
-    session_id: str, scrollback_lines: int = 200,
+    session_id: str,
+    scrollback_lines: int = 200,
 ) -> dict[str, Any]:
     """Read-only snapshot of the pane. No side effects.
 
@@ -202,7 +205,9 @@ async def shell_observe(
 
 @mcp.tool()
 async def shell_wait(
-    session_id: str, timeout_s: float = 30.0, settle_ms: int = 300,
+    session_id: str,
+    timeout_s: float = 30.0,
+    settle_ms: int = 300,
 ) -> dict[str, str]:
     """Block until the pane settles (quiet for settle_ms) or `timeout_s`.
 
@@ -211,7 +216,8 @@ async def shell_wait(
     shell_run ("settled"/"timeout"/"pattern_prompt").
     """
     status = await _get(session_id).wait_for_idle(
-        timeout_s=timeout_s, settle_ms=settle_ms,
+        timeout_s=timeout_s,
+        settle_ms=settle_ms,
     )
     return {"status": status}
 
@@ -263,9 +269,21 @@ async def run_task(
         await asyncio.to_thread(
             subprocess.run,  # noqa: S603
             [
-                "tmux", "-L", tmux_socket, "-f", "/dev/null",  # noqa: S607
-                "new-session", "-d", "-s", "t",
-                "-c", cwd_arg, "-x", "120", "-y", "30",
+                "tmux",
+                "-L",
+                tmux_socket,
+                "-f",
+                "/dev/null",  # noqa: S607
+                "new-session",
+                "-d",
+                "-s",
+                "t",
+                "-c",
+                cwd_arg,
+                "-x",
+                "120",
+                "-y",
+                "30",
             ],
             check=True,
         )
@@ -273,12 +291,19 @@ async def run_task(
         return {
             "status": "error",
             "summary": f"failed to spawn tmux session: {e}",
-            "decisions": 0, "tokens": {},
+            "decisions": 0,
+            "tokens": {},
         }
-    pane = (await asyncio.to_thread(
-        subprocess.check_output,  # noqa: S603
-        ["tmux", "-L", tmux_socket, "display-message", "-p", "-t", "t", "#{pane_id}"],  # noqa: S607
-    )).decode().strip()
+    pane = (
+        (
+            await asyncio.to_thread(
+                subprocess.check_output,  # noqa: S603
+                ["tmux", "-L", tmux_socket, "display-message", "-p", "-t", "t", "#{pane_id}"],  # noqa: S607
+            )
+        )
+        .decode()
+        .strip()
+    )
 
     sock_dir = Path.home() / ".tmuxllm"
     sock_dir.mkdir(parents=True, exist_ok=True)
@@ -301,13 +326,16 @@ async def run_task(
         return {
             "status": "timeout",
             "summary": f"run_task exceeded {timeout_s}s wall clock",
-            "decisions": 0, "tokens": {},
+            "decisions": 0,
+            "tokens": {},
         }
     except BaseExceptionGroup as eg:
         msgs = "; ".join(f"{type(e).__name__}: {e}" for e in eg.exceptions)
         return {
-            "status": "error", "summary": msgs,
-            "decisions": 0, "tokens": {},
+            "status": "error",
+            "summary": msgs,
+            "decisions": 0,
+            "tokens": {},
         }
     finally:
         # Kill the disposable tmux server we spawned. Best-effort — if it's

@@ -8,6 +8,7 @@ test_shell_session.py; duplicating that coverage here would be redundant.
 Skip cleanly if the optional `mcp` dep isn't installed — the MCP server
 is an optional extra, not a core dependency.
 """
+
 from __future__ import annotations
 
 import pytest
@@ -64,7 +65,9 @@ async def test_mcp_shell_run_routes_through_session_registry(short_tmp, monkeypa
     sid = start["session_id"]
     try:
         run = await mcp_server.shell_run(
-            session_id=sid, command="echo mcp-smoke", timeout_s=10.0,
+            session_id=sid,
+            command="echo mcp-smoke",
+            timeout_s=10.0,
         )
         assert run["status"] == "settled"
         assert run["exit_code"] == 0

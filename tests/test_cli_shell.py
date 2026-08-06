@@ -6,6 +6,7 @@ from one call in the next. The CLI must stay stateless across
 invocations (tmux server IS the state), so test methods issue separate
 main() calls even for logically-related operations.
 """
+
 from __future__ import annotations
 
 import json
@@ -135,14 +136,16 @@ def test_send_text_and_send_key_manual_flow(started_session, capsys):
     model-consumer would use to answer a prompt (send-text the password,
     send-key Enter)."""
     code, _out, _ = _run_cli(
-        ["send-text", started_session, "echo via-primitives"], capsys,
+        ["send-text", started_session, "echo via-primitives"],
+        capsys,
     )
     assert code == 0
     code, _out, _ = _run_cli(["send-key", started_session, "Enter"], capsys)
     assert code == 0
     # Give it a beat to execute — observe once, check scrollback.
     code, _out, _ = _run_cli(
-        ["wait", started_session, "--timeout", "3", "--settle-ms", "200"], capsys,
+        ["wait", started_session, "--timeout", "3", "--settle-ms", "200"],
+        capsys,
     )
     assert code == 0
     code, out, _ = _run_cli(["observe", started_session], capsys)
@@ -154,7 +157,8 @@ def test_send_key_rejects_unknown_key(started_session, capsys):
     """Unknown key name must fail with exit=1 and NOT send anything. Guards
     against a typo in a model's output reaching tmux send-keys."""
     code, _out, err = _run_cli(
-        ["send-key", started_session, "DefinitelyNotAKey"], capsys,
+        ["send-key", started_session, "DefinitelyNotAKey"],
+        capsys,
     )
     assert code == 1
     assert "unknown key" in err.lower()
@@ -191,7 +195,8 @@ def test_unknown_session_fails_with_actionable_error(capsys):
     message on stderr (not a cryptic tmux error). Models will see this
     and need to know to start a new session."""
     code, _out, err = _run_cli(
-        ["run", f"{_SESSION_PREFIX}nonexistent", "echo x"], capsys,
+        ["run", f"{_SESSION_PREFIX}nonexistent", "echo x"],
+        capsys,
     )
     assert code == 1
     assert "unknown session" in err.lower()
@@ -202,8 +207,16 @@ def test_run_with_no_exit_code_still_returns_settled(started_session, capsys):
     REPL). The quiet-window fallback must still settle on a short
     command so the CLI doesn't hang until --timeout."""
     code, out, _ = _run_cli(
-        ["run", started_session, "echo replless",
-         "--no-exit-code", "--timeout", "5", "--settle-ms", "200"],
+        [
+            "run",
+            started_session,
+            "echo replless",
+            "--no-exit-code",
+            "--timeout",
+            "5",
+            "--settle-ms",
+            "200",
+        ],
         capsys,
     )
     assert code == 0
@@ -223,7 +236,10 @@ def test_cli_invoked_as_subprocess_emits_valid_json_line(tmp_path):
     }
     result = subprocess.run(
         [sys.executable, "-m", "tmuxllm.cli_shell", "start"],
-        check=False, capture_output=True, text=True, env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
     )
     assert result.returncode == 0, f"stderr: {result.stderr}"
     out = json.loads(result.stdout)
@@ -231,5 +247,7 @@ def test_cli_invoked_as_subprocess_emits_valid_json_line(tmp_path):
     # Clean up.
     subprocess.run(
         [sys.executable, "-m", "tmuxllm.cli_shell", "end", sid],
-        check=False, capture_output=True, env=env,
+        check=False,
+        capture_output=True,
+        env=env,
     )

@@ -18,6 +18,7 @@ ShishiOdoshi bucket. Password-prompt detection is done by running the
 curated regex set against the scrollback each poll tick, which covers the
 interactive case for `run`. No difference the consuming model would see.
 """
+
 # ruff: noqa: T201, S603, S607  # print is the CLI UX; tmux/ps are hard deps with literal args
 from __future__ import annotations
 
@@ -88,7 +89,8 @@ def _session_exists(session_id: str) -> bool:
         return False
     proc = subprocess.run(
         ["tmux", "-L", session_id, "has-session", "-t", "t"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         check=False,
     )
     return proc.returncode == 0
@@ -115,9 +117,21 @@ def cmd_start(args: argparse.Namespace) -> int:
     try:
         subprocess.run(
             [
-                "tmux", "-L", session_id, "-f", "/dev/null",
-                "new-session", "-d", "-s", "t",
-                "-c", cwd, "-x", "120", "-y", "30",
+                "tmux",
+                "-L",
+                session_id,
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                "t",
+                "-c",
+                cwd,
+                "-x",
+                "120",
+                "-y",
+                "30",
             ],
             check=True,
         )
@@ -175,7 +189,8 @@ async def cmd_run_async(args: argparse.Namespace) -> int:
         return 1
 
     status, patterns = await _wait(
-        tmux=tmux, pane=pane,
+        tmux=tmux,
+        pane=pane,
         sentinel=sentinel if capture_exit_code else None,
         timeout_s=args.timeout,
         settle_ms=args.settle_ms,
@@ -192,16 +207,17 @@ async def cmd_run_async(args: argparse.Namespace) -> int:
         after_content = _strip_trailing_blanks(after_scrollback)
         lines = after_content.splitlines()
         new_output = (
-            "\n".join(lines[before_line_count:]).rstrip()
-            if len(lines) > before_line_count else ""
+            "\n".join(lines[before_line_count:]).rstrip() if len(lines) > before_line_count else ""
         )
 
-    _print_json({
-        "stdout": new_output,
-        "exit_code": exit_code,
-        "status": status,
-        "pending_patterns": list(patterns),
-    })
+    _print_json(
+        {
+            "stdout": new_output,
+            "exit_code": exit_code,
+            "status": status,
+            "pending_patterns": list(patterns),
+        }
+    )
     return 0
 
 
@@ -248,6 +264,7 @@ async def cmd_send_signal_async(args: argparse.Namespace) -> int:
         _print_error(f"pane_pid failed: {e}")
         return 1
     from .dispatcher import TmuxPaneExecutor  # noqa: PLC0415 — optional heavy import
+
     executor = TmuxPaneExecutor(tmux=tmux, pane=pane, shell_pid=shell_pid)
     await executor.send_signal(args.signal)
     _print_json({"ok": True})
@@ -267,12 +284,14 @@ async def cmd_observe_async(args: argparse.Namespace) -> int:
         current = ""
     is_idle = bool(current) and current in _SHELL_NAMES
     patterns = _scan_priority_patterns(scrollback)
-    _print_json({
-        "scrollback": scrollback,
-        "current_command": current,
-        "is_idle": is_idle,
-        "pending_patterns": patterns,
-    })
+    _print_json(
+        {
+            "scrollback": scrollback,
+            "current_command": current,
+            "is_idle": is_idle,
+            "pending_patterns": patterns,
+        }
+    )
     return 0
 
 
@@ -282,8 +301,11 @@ async def cmd_wait_async(args: argparse.Namespace) -> int:
     tmux = TmuxClient(socket=args.session_id)
     pane = await _get_pane_id(args.session_id)
     status, patterns = await _wait(
-        tmux=tmux, pane=pane, sentinel=None,
-        timeout_s=args.timeout, settle_ms=args.settle_ms,
+        tmux=tmux,
+        pane=pane,
+        sentinel=None,
+        timeout_s=args.timeout,
+        settle_ms=args.settle_ms,
     )
     _print_json({"status": status, "pending_patterns": list(patterns)})
     return 0
@@ -295,7 +317,9 @@ def cmd_end(args: argparse.Namespace) -> int:
     if _session_exists(args.session_id):
         subprocess.run(
             ["tmux", "-L", args.session_id, "kill-server"],
-            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         sock_path = _tmux_sock_dir() / args.session_id
         with contextlib.suppress(FileNotFoundError):
@@ -439,7 +463,8 @@ def _build_parser() -> argparse.ArgumentParser:
     s.add_argument("--timeout", type=float, default=30.0, metavar="SECS")
     s.add_argument("--settle-ms", type=int, default=300, metavar="MS")
     s.add_argument(
-        "--no-exit-code", action="store_true",
+        "--no-exit-code",
+        action="store_true",
         help="Skip sentinel trailer (for REPLs where ';' is a syntax error).",
     )
     s.set_defaults(func=cmd_run_async, is_async=True)

@@ -14,6 +14,7 @@ signals, two isolated tmux servers (one per agent — `set-hook -t pane`
 is session-scoped, so co-located agents would clobber each other's
 trigger sockets).
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -39,9 +40,7 @@ pytestmark = [pytest.mark.e2e, pytest.mark.tmux]
 # to ANTHROPIC_API_KEY when the profile leaves `api_key_env` unset, matching
 # `agent.run_agent`'s own fallback (agent.py:136).
 _PROFILE = os.environ.get("TMUXLLM_PROFILE", "claude-opus")
-_REQUIRED_API_KEY_ENV = (
-    load_profile(resolve_profile(_PROFILE)).api_key_env or "ANTHROPIC_API_KEY"
-)
+_REQUIRED_API_KEY_ENV = load_profile(resolve_profile(_PROFILE)).api_key_env or "ANTHROPIC_API_KEY"
 
 
 def _spawn_isolated_tmux() -> tuple[str, str]:
@@ -53,15 +52,29 @@ def _spawn_isolated_tmux() -> tuple[str, str]:
     socket = f"tmuxllm-eda-{uuid.uuid4().hex[:8]}"
     subprocess.run(
         [
-            "tmux", "-L", socket, "-f", "/dev/null",
-            "new-session", "-d", "-s", "t",
-            "-x", "120", "-y", "30",
+            "tmux",
+            "-L",
+            socket,
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "t",
+            "-x",
+            "120",
+            "-y",
+            "30",
         ],
         check=True,
     )
-    pane = subprocess.check_output(
-        ["tmux", "-L", socket, "display-message", "-p", "-t", "t", "#{pane_id}"],
-    ).decode().strip()
+    pane = (
+        subprocess.check_output(
+            ["tmux", "-L", socket, "display-message", "-p", "-t", "t", "#{pane_id}"],
+        )
+        .decode()
+        .strip()
+    )
     return socket, pane
 
 
@@ -146,9 +159,8 @@ def _decision_summary(log_path: Path, n: int = 12) -> str:
         decisions.append(f"  {name}({args})")
     if not decisions:
         return "(no decisions logged)"
-    return (
-        f"{len(decisions)} decisions; last {min(n, len(decisions))}:\n"
-        + "\n".join(decisions[-n:])
+    return f"{len(decisions)} decisions; last {min(n, len(decisions))}:\n" + "\n".join(
+        decisions[-n:]
     )
 
 

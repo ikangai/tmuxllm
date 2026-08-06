@@ -119,5 +119,3 @@ async def test_scan_loop_drives_state_tick(short_tmp, tmux_server, pane_id):
     await asyncio.wait_for(task, timeout=2.0)
 
     assert state.tick_calls >= 2
-
-

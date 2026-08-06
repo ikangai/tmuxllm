@@ -206,6 +206,7 @@ async def test_pane_log_path_with_spaces_is_shell_quoted(tmux_server, pane_id, t
     # The file should accumulate pane output — drive a benign command through
     # the pane and confirm the bytes land at the quoted path.
     import asyncio as _asyncio
+
     await t.send_keys(pane_id, "echo PANE_LOG_QUOTED_OK")
     await t.send_named_key(pane_id, "Enter")
     await _asyncio.sleep(0.4)

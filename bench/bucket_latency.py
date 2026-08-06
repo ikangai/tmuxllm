@@ -12,6 +12,7 @@ script to measure the effect. A correctness guard (the existing
 test_bucket.py + test_state.py suites) keeps the optimizer from cheating
 via a degenerate "always tip" strategy.
 """
+
 from __future__ import annotations
 
 import statistics

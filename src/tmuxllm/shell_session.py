@@ -16,6 +16,7 @@ assumes a POSIX-ish shell where `;` chains commands and `$?` holds the
 last exit code (bash / zsh / sh / fish-3.x-with-bashism). For commands run
 inside a REPL rather than a shell, pass `capture_exit_code=False`.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -83,15 +84,31 @@ def _spawn_tmux_pane(socket: str, cwd: str) -> str:
     """
     subprocess.run(
         [
-            "tmux", "-L", socket, "-f", "/dev/null",
-            "new-session", "-d", "-s", "t",
-            "-c", cwd, "-x", "120", "-y", "30",
+            "tmux",
+            "-L",
+            socket,
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "t",
+            "-c",
+            cwd,
+            "-x",
+            "120",
+            "-y",
+            "30",
         ],
         check=True,
     )
-    pane = subprocess.check_output(
-        ["tmux", "-L", socket, "display-message", "-p", "-t", "t", "#{pane_id}"],
-    ).decode().strip()
+    pane = (
+        subprocess.check_output(
+            ["tmux", "-L", socket, "display-message", "-p", "-t", "t", "#{pane_id}"],
+        )
+        .decode()
+        .strip()
+    )
     return pane
 
 
@@ -100,8 +117,12 @@ async def _kill_tmux_server(socket: str) -> None:
     close() must be safe to call repeatedly and must not mask upstream
     exceptions with teardown noise."""
     proc = await asyncio.create_subprocess_exec(
-        "tmux", "-L", socket, "kill-server",
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        "tmux",
+        "-L",
+        socket,
+        "kill-server",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
     )
     with contextlib.suppress(Exception):
         await asyncio.wait_for(proc.wait(), timeout=2.0)
@@ -109,6 +130,7 @@ async def _kill_tmux_server(socket: str) -> None:
     # on a worker thread so this async function doesn't block the loop —
     # the unlink itself is fast but we also avoid the ASYNC240 lint tripping.
     import os  # noqa: PLC0415 — teardown-only
+
     sock_path = Path(f"/tmp/tmux-{os.getuid()}/{socket}")  # noqa: S108
     await asyncio.to_thread(_unlink_best_effort, sock_path)
 
@@ -180,7 +202,10 @@ class ShellSession:
 
         await install_pane_hooks(tmux, pane, socket_path=str(agent_sock))
         pipeline = PipelineRunner(
-            tmux=tmux, pane=pane, state=state, socket_path=str(agent_sock),
+            tmux=tmux,
+            pane=pane,
+            state=state,
+            socket_path=str(agent_sock),
         )
         executor = TmuxPaneExecutor(tmux=tmux, pane=pane, shell_pid=shell_pid)
 
@@ -287,16 +312,15 @@ class ShellSession:
     async def observe(self, *, scrollback_lines: int = 200) -> Observation:
         """Snapshot the pane without driving it. Read-only."""
         scrollback = await self.tmux.capture_pane(
-            self.pane, scrollback=scrollback_lines,
+            self.pane,
+            scrollback=scrollback_lines,
         )
         try:
             flags = await self.tmux.pane_flags(self.pane)
             current = flags.current_command
         except TmuxError:
             current = ""
-        is_idle = bool(current) and (
-            current == self._shell_name or current in _SHELL_NAMES
-        )
+        is_idle = bool(current) and (current == self._shell_name or current in _SHELL_NAMES)
         patterns = tuple(self._snapshot_pattern_names())
         return Observation(
             scrollback=scrollback,
@@ -307,14 +331,18 @@ class ShellSession:
         )
 
     async def wait_for_idle(
-        self, *, timeout_s: float = 30.0, settle_ms: int = 300,
+        self,
+        *,
+        timeout_s: float = 30.0,
+        settle_ms: int = 300,
     ) -> str:
         """Block until the pane settles or `timeout_s` elapses. Returns the
         status string — same discriminator as `RunResult.status`. Useful
         after a manual send_text/send_key to wait out the command without
         going through `run()`."""
         status, _ = await self._wait_for_settle(
-            timeout_s=timeout_s, settle_ms=settle_ms,
+            timeout_s=timeout_s,
+            settle_ms=settle_ms,
             patterns_before=self._snapshot_pattern_names(),
         )
         return status
@@ -331,7 +359,9 @@ class ShellSession:
         self.pipeline.stop()
         if self._pipeline_task is not None:
             with contextlib.suppress(
-                asyncio.CancelledError, TimeoutError, BaseExceptionGroup,
+                asyncio.CancelledError,
+                TimeoutError,
+                BaseExceptionGroup,
             ):
                 await asyncio.wait_for(self._pipeline_task, timeout=2.0)
         await _kill_tmux_server(self._tmux_server_socket)
@@ -418,7 +448,8 @@ class ShellSession:
 
             try:
                 await asyncio.wait_for(
-                    self.state.interrupt.wait(), timeout=poll_interval_s,
+                    self.state.interrupt.wait(),
+                    timeout=poll_interval_s,
                 )
                 self.state.interrupt.clear()
             except TimeoutError:

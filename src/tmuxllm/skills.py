@@ -22,7 +22,6 @@ from pathlib import Path
 
 import yaml
 
-
 # Phase 5 piece 6: capability vocabulary. Skills declare what they need
 # in their frontmatter:
 #

@@ -12,6 +12,7 @@ scrollback budgets.
 Each test is a separate assertion about capture fidelity. The count of
 passing tests is the autoresearch metric (higher is better).
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -70,8 +71,7 @@ async def test_pre_tui_scrollback_survives_alt_screen_exit(tmux_server, pane_id)
         tmux=t, pane=pane_id, state=AgentState(), action_history=[], goal="x"
     )
     combined = (
-        payload["current_observation"]["scrollback"]
-        + payload["current_observation"]["visible"]
+        payload["current_observation"]["scrollback"] + payload["current_observation"]["visible"]
     )
     assert "PRE_TUI_MARKER_XYZZY" in combined
 
@@ -126,9 +126,7 @@ async def test_busy_session_keeps_earliest_command_recoverable(tmux_server, pane
     t = TmuxClient(socket=tmux_server)
     await _run_shell(t, pane_id, "echo FIRST_COMMAND_TOKEN_ABCDEF", settle_s=0.3)
     # Generate ~600 lines of noise on top.
-    await _run_shell(
-        t, pane_id, "awk 'BEGIN{for(i=0;i<600;i++) print \"noise_\" i}'", settle_s=1.5
-    )
+    await _run_shell(t, pane_id, "awk 'BEGIN{for(i=0;i<600;i++) print \"noise_\" i}'", settle_s=1.5)
     payload = await build_rich_payload(
         tmux=t, pane=pane_id, state=AgentState(), action_history=[], goal="x"
     )
@@ -145,9 +143,7 @@ async def test_ansi_visible_preserves_escape_codes(tmux_server, pane_id):
     so the reasoner can see color state / cursor context."""
     t = TmuxClient(socket=tmux_server)
     # printf a colored token
-    await _run_shell(
-        t, pane_id, "printf '\\033[31mREDTOKEN\\033[0m\\n'", settle_s=0.3
-    )
+    await _run_shell(t, pane_id, "printf '\\033[31mREDTOKEN\\033[0m\\n'", settle_s=0.3)
     payload = await build_rich_payload(
         tmux=t, pane=pane_id, state=AgentState(), action_history=[], goal="x"
     )

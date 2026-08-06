@@ -503,9 +503,7 @@ async def test_litellm_emits_usage_chunk_from_final_chunk(monkeypatch):
 
     client = LiteLLMClient(model="anthropic/claude-opus-4-7")
     usage_chunks = [
-        c
-        async for c in client.stream(messages=[], tools=[])
-        if c.get("type") == "usage"
+        c async for c in client.stream(messages=[], tools=[]) if c.get("type") == "usage"
     ]
     assert len(usage_chunks) == 1
     u = usage_chunks[0]["usage"]
@@ -558,9 +556,7 @@ async def test_litellm_usage_from_openai_compat_prompt_tokens_details(monkeypatc
 
     client = LiteLLMClient(model="openrouter/openai/gpt-4o-mini", tool_dialect="openai")
     usage_chunks = [
-        c
-        async for c in client.stream(messages=[], tools=[])
-        if c.get("type") == "usage"
+        c async for c in client.stream(messages=[], tools=[]) if c.get("type") == "usage"
     ]
     assert len(usage_chunks) == 1
     u = usage_chunks[0]["usage"]
@@ -620,9 +616,7 @@ async def test_litellm_emits_usage_chunk_per_chunk_that_carries_usage(monkeypatc
 
     client = LiteLLMClient(model="anthropic/claude-opus-4-7")
     usage_chunks = [
-        c
-        async for c in client.stream(messages=[], tools=[])
-        if c.get("type") == "usage"
+        c async for c in client.stream(messages=[], tools=[]) if c.get("type") == "usage"
     ]
     # Both carrier chunks surface — the Reasoner decides which wins.
     assert [u["usage"].output_tokens for u in usage_chunks] == [0, 50]
@@ -657,7 +651,10 @@ async def test_reasoner_takes_last_usage_when_stream_yields_multiple(monkeypatch
 
     state = AgentState()
     r = Reasoner(
-        llm=MultiUsageLLM(), state=state, build_payload=payload, system_prompt="sys",
+        llm=MultiUsageLLM(),
+        state=state,
+        build_payload=payload,
+        system_prompt="sys",
     )
     decision = await r.reason_once()
     assert decision.usage is not None
@@ -699,9 +696,7 @@ async def test_litellm_no_usage_chunk_when_provider_omits_usage(monkeypatch):
 
     client = LiteLLMClient(model="ollama/qwen")
     usage_chunks = [
-        c
-        async for c in client.stream(messages=[], tools=[])
-        if c.get("type") == "usage"
+        c async for c in client.stream(messages=[], tools=[]) if c.get("type") == "usage"
     ]
     assert usage_chunks == []
 

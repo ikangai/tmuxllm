@@ -3,7 +3,6 @@ import pytest
 from tmuxllm.installer import install_pane_hooks
 from tmuxllm.tmux import TmuxClient
 
-
 # Removed: test_install_sets_monitor_options /
 # test_install_sets_hooks_for_activity_silence_bell. The
 # alert-activity/-silence/-bell hook path was non-functional in
@@ -117,15 +116,13 @@ async def test_pipe_pane_emits_activity_on_output(tmux_server, pane_id, short_tm
     deep enough on macOS to exceed AF_UNIX SUN_PATH (104 bytes).
     """
     import asyncio
-    import os
 
     t = TmuxClient(socket=tmux_server)
     socket_path = short_tmp / "agent.sock"
 
     # Stand up a tiny listener mirroring HookListener's protocol.
     received: list[str] = []
-    if os.path.exists(socket_path):
-        os.unlink(socket_path)
+    socket_path.unlink(missing_ok=True)
     socket_path.parent.mkdir(parents=True, exist_ok=True)
 
     async def accept(reader, writer):
@@ -160,5 +157,4 @@ async def test_pipe_pane_emits_activity_on_output(tmux_server, pane_id, short_tm
     finally:
         server.close()
         await server.wait_closed()
-        if os.path.exists(socket_path):
-            os.unlink(socket_path)
+        socket_path.unlink(missing_ok=True)

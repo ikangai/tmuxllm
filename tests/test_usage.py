@@ -12,6 +12,7 @@ The type must tolerate the two usage shapes LiteLLM exposes in practice:
 Plus it must be addable so per-cycle usage (across parser retries) and
 per-session totals (across cycles) compose naturally.
 """
+
 from __future__ import annotations
 
 from tmuxllm.llm import UsageStats
@@ -102,7 +103,10 @@ def test_usage_stats_to_dict_has_stable_keys():
     schema. Fix them here so a rename triggers a test failure, not a silent
     schema drift across log files."""
     u = UsageStats(
-        input_tokens=1, output_tokens=2, cache_read_tokens=3, cache_creation_tokens=4,
+        input_tokens=1,
+        output_tokens=2,
+        cache_read_tokens=3,
+        cache_creation_tokens=4,
     )
     assert u.to_dict() == {
         "input_tokens": 1,
