@@ -63,6 +63,9 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# Plan docs are historical records — ruff ≥0.16 format-checks Python code
+# fences inside markdown, which would rewrite them.
+extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "ASYNC"]
