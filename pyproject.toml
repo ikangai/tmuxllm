@@ -14,12 +14,12 @@ dev = [
     "ruff>=0.5",
     # Included in dev so full-suite `pytest` exercises the MCP-server tests;
     # omitted from the core runtime deps so the library stays lean.
-    "mcp>=1.2",
+    "mcp>=1.2,<2",  # 2.x removed mcp.server.fastmcp
 ]
 # MCP server mode: exposes tmuxllm's settling / classification primitives
 # as tools an external LLM can call. Opt-in so the core library stays lean.
 mcp = [
-    "mcp>=1.2",
+    "mcp>=1.2,<2",  # 2.x removed mcp.server.fastmcp
 ]
 
 [project.scripts]
