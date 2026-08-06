@@ -70,11 +70,11 @@ def test_cli_json_output_shape_is_pinned(monkeypatch, capsys):
 
     The Claude Code skill (and any caller of `tmuxllm --json '...'`)
     parses `{status, summary, decisions, tokens: {input_tokens,
-    output_tokens, cache_read_tokens, cache_creation_tokens}}`. Adding,
-    removing, or renaming any of these keys silently breaks the
-    integration — no schema validates this on the wire. This test pins
-    the shape so refactors trip on it intentionally rather than in
-    production.
+    output_tokens, cache_read_tokens, cache_creation_tokens}, elapsed_s,
+    cost_usd}`. Adding, removing, or renaming any of these keys silently
+    breaks the integration — no schema validates this on the wire. This
+    test pins the shape so refactors trip on it intentionally rather
+    than in production.
     """
     import json
 
@@ -92,6 +92,8 @@ def test_cli_json_output_shape_is_pinned(monkeypatch, capsys):
             cache_creation_tokens=0,
         ),
         decisions=3,
+        elapsed_s=12.345,
+        cost_usd=0.001234,
     )
 
     async def _fake_run_agent(cfg: AgentConfig) -> AgentResult:
@@ -116,9 +118,14 @@ def test_cli_json_output_shape_is_pinned(monkeypatch, capsys):
     # caller contract; removing/renaming is also breaking. Either case
     # should fail this test loudly so the skill + downstream parsers can
     # be updated in lockstep.
-    assert set(parsed.keys()) == {"status", "summary", "decisions", "tokens"}, (
-        f"unexpected keys: {set(parsed.keys())}"
-    )
+    assert set(parsed.keys()) == {
+        "status",
+        "summary",
+        "decisions",
+        "tokens",
+        "elapsed_s",
+        "cost_usd",
+    }, f"unexpected keys: {set(parsed.keys())}"
     assert parsed["status"] == "success"
     assert parsed["summary"] == "ok"
     assert parsed["decisions"] == 3
@@ -131,6 +138,41 @@ def test_cli_json_output_shape_is_pinned(monkeypatch, capsys):
         "cache_read_tokens",
         "cache_creation_tokens",
     }, f"unexpected tokens keys: {set(parsed['tokens'].keys())}"
+    # elapsed_s is rounded to ms; cost_usd is rounded to a microdollar.
+    assert parsed["elapsed_s"] == 12.345
+    assert parsed["cost_usd"] == 0.001234
+
+
+def test_cli_json_output_cost_usd_is_null_when_unpriced(monkeypatch, capsys):
+    """`cost_usd: null` is the contract for unpriced models (local Ollama,
+    claude-cli/... subscription billing). The JSON must emit `null`, not
+    omit the field, so structured callers can branch on `cost is None`
+    without key-existence checks."""
+    import json
+
+    from tmuxllm import cli as cli_mod
+    from tmuxllm.agent import AgentConfig, AgentResult
+    from tmuxllm.llm import UsageStats
+
+    fake_result = AgentResult(
+        status="success",
+        summary="ok",
+        total_usage=UsageStats(input_tokens=5, output_tokens=1),
+        decisions=1,
+        elapsed_s=0.5,
+        cost_usd=None,
+    )
+
+    async def _fake_run_agent(cfg: AgentConfig) -> AgentResult:
+        return fake_result
+
+    monkeypatch.setattr(cli_mod, "run_agent", _fake_run_agent)
+    cfg = AgentConfig(pane="%0", socket_path="/tmp/x.sock", goal="g", profile_path="p.yaml")
+    cli_mod._run_agent_exit_code(cfg, as_json=True)
+
+    parsed = json.loads(capsys.readouterr().out.strip())
+    assert "cost_usd" in parsed
+    assert parsed["cost_usd"] is None
 
 
 def test_cli_help_documents_no_dispatch_flag():
@@ -633,6 +675,179 @@ def test_cli_passes_composed_system_prompt_to_agent(tmp_path, monkeypatch):
     assert "ROOT-AGENT-MARKER-789" in sp, "AGENTS.md content must be in the system prompt"
     assert "audit-tests" in sp, "skill inventory must be in the system prompt"
     assert "send_text" in sp, "default system prompt must still be the base"
+
+
+# --- _LLMCallTracer + --trace flag ---
+
+
+def test_llm_call_tracer_prints_per_call_line(capsys):
+    """Each call to the tracer prints one stderr line with component,
+    model, token counts, elapsed, and (when known) cost. Live output
+    matters because long runs accumulate spend silently otherwise."""
+    from tmuxllm import cli as cli_mod
+    from tmuxllm.llm import LLMCallRecord, UsageStats
+
+    tracer = cli_mod._LLMCallTracer()
+    tracer(
+        LLMCallRecord(
+            ts=0.0,
+            component="reasoner",
+            model="anthropic/claude-opus-4-7",
+            elapsed_s=4.2,
+            usage=UsageStats(input_tokens=12345, output_tokens=42, cache_read_tokens=8000),
+            ok=True,
+        )
+    )
+    err = capsys.readouterr().err
+    assert "[trace]" in err
+    assert "reasoner" in err
+    assert "anthropic/claude-opus-4-7" in err
+    assert "in=12345" in err
+    assert "out=42" in err
+    assert "cache_read=8000" in err
+    assert "elapsed=4.2s" in err
+    # Opus 4.7 is in LiteLLM's price table → cost printed.
+    assert "cost=$" in err
+
+
+def test_llm_call_tracer_omits_cost_for_unpriced_model(capsys):
+    """Local models (Ollama) aren't in LiteLLM's price table — the line
+    must show tokens + elapsed but no `cost=$...` token."""
+    from tmuxllm import cli as cli_mod
+    from tmuxllm.llm import LLMCallRecord, UsageStats
+
+    tracer = cli_mod._LLMCallTracer()
+    tracer(
+        LLMCallRecord(
+            ts=0.0,
+            component="reasoner",
+            model="ollama/qwen3:0.6b",
+            elapsed_s=1.0,
+            usage=UsageStats(input_tokens=100, output_tokens=20),
+            ok=True,
+        )
+    )
+    err = capsys.readouterr().err
+    assert "[trace]" in err
+    assert "ollama/qwen3:0.6b" in err
+    assert "cost=" not in err
+
+
+def test_llm_call_tracer_marks_failed_calls(capsys):
+    """A failed call's stderr line must surface the error so the user
+    knows the trace is incomplete by their own measure."""
+    from tmuxllm import cli as cli_mod
+    from tmuxllm.llm import LLMCallRecord, UsageStats
+
+    tracer = cli_mod._LLMCallTracer()
+    tracer(
+        LLMCallRecord(
+            ts=0.0,
+            component="reasoner",
+            model="anthropic/claude-opus-4-7",
+            elapsed_s=0.2,
+            usage=UsageStats(),
+            ok=False,
+            error="RuntimeError: provider boom",
+        )
+    )
+    err = capsys.readouterr().err
+    assert "ERROR=" in err
+    assert "provider boom" in err
+
+
+def test_llm_call_tracer_breakdown_groups_by_component_and_model(capsys):
+    """The end-of-run table groups per (component, model) and totals
+    calls + tokens + elapsed + cost. This is the load-bearing output for
+    deciding which component to swap to a cheaper model."""
+    from tmuxllm import cli as cli_mod
+    from tmuxllm.llm import LLMCallRecord, UsageStats
+
+    tracer = cli_mod._LLMCallTracer()
+    # Two reasoner calls + one compactor call.
+    for _ in range(2):
+        tracer(
+            LLMCallRecord(
+                ts=0.0,
+                component="reasoner",
+                model="anthropic/claude-opus-4-7",
+                elapsed_s=4.0,
+                usage=UsageStats(input_tokens=10000, output_tokens=200, cache_read_tokens=8000),
+                ok=True,
+            )
+        )
+    tracer(
+        LLMCallRecord(
+            ts=0.0,
+            component="compactor",
+            model="anthropic/claude-haiku-4-5",
+            elapsed_s=0.5,
+            usage=UsageStats(input_tokens=2000, output_tokens=100),
+            ok=True,
+        )
+    )
+    capsys.readouterr()  # drop the per-call lines
+
+    tracer.emit_breakdown()
+    err = capsys.readouterr().err
+    assert "trace summary:" in err
+    assert "reasoner" in err
+    assert "compactor" in err
+    assert "anthropic/claude-opus-4-7" in err
+    assert "anthropic/claude-haiku-4-5" in err
+    # Total row carries the cumulative call count (2 + 1 = 3).
+    lines = err.splitlines()
+    total_line = next(line for line in lines if " total " in line)
+    assert " 3 " in total_line  # calls column
+
+
+def test_llm_call_tracer_breakdown_no_records_is_silent(capsys):
+    """No records → no breakdown output. Avoids a misleading empty table
+    when the trace is enabled but the run terminated before any LLM call."""
+    from tmuxllm import cli as cli_mod
+
+    tracer = cli_mod._LLMCallTracer()
+    tracer.emit_breakdown()
+    assert capsys.readouterr().err == ""
+
+
+def test_llm_call_tracer_breakdown_marks_unpriced_with_asterisk(capsys):
+    """When at least one row contains an unpriced call, the cost column
+    gets a `*` annotation and a footnote explains the partial coverage.
+    Users on local-model setups need to know the figure is a lower bound."""
+    from tmuxllm import cli as cli_mod
+    from tmuxllm.llm import LLMCallRecord, UsageStats
+
+    tracer = cli_mod._LLMCallTracer()
+    tracer(
+        LLMCallRecord(
+            ts=0.0,
+            component="reasoner",
+            model="ollama/qwen3:0.6b",
+            elapsed_s=1.0,
+            usage=UsageStats(input_tokens=100, output_tokens=20),
+            ok=True,
+        )
+    )
+    capsys.readouterr()  # drop per-call line
+
+    tracer.emit_breakdown()
+    err = capsys.readouterr().err
+    assert "n/a" in err or "*" in err
+    assert "cost partial" in err
+
+
+def test_cli_help_documents_trace_flag():
+    """--trace must appear in --help so users discover the cost-attribution
+    surface without having to read source."""
+    r = subprocess.run(
+        [sys.executable, "-m", "tmuxllm.cli", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0
+    assert "--trace" in r.stdout
+    assert "breakdown" in r.stdout.lower() or "per-llm-call" in r.stdout.lower()
 
 
 # --- _load_dotenv ---

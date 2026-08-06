@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from .events import Event, Kind
+from .llm import LLMCallRecord, LLMCallSink, UsageStats
 from .state import AgentState
 
 # Summariser contract for the Haiku fallback (design §7 (z)).
@@ -68,6 +71,7 @@ def make_haiku_summariser(
     api_base: str | None = None,
     api_key: str | None = None,
     timeout_s: float = 30.0,
+    on_llm_call: LLMCallSink | None = None,
 ) -> Summariser:
     """Build a :data:`Summariser` that calls ``model`` via LiteLLM to compress
     a rolling summary.
@@ -75,6 +79,11 @@ def make_haiku_summariser(
     Designed to be failure-tolerant (returns ``None`` on any LiteLLM error):
     the compactor's contract is that semantic compression is best-effort and
     the deterministic summary always remains a safe fallback.
+
+    When `on_llm_call` is provided, every invocation emits an LLMCallRecord
+    with `component="compactor"`, the model identifier, and timing/usage
+    pulled from the LiteLLM response — surfacing the otherwise-invisible
+    background spend on long sessions.
     """
 
     async def summarise(rolling: str) -> str | None:
@@ -82,6 +91,11 @@ def make_haiku_summariser(
         # configured, and keeps test imports fast.
         import litellm  # noqa: PLC0415
 
+        ts = time.time()
+        t0 = time.monotonic()
+        usage = UsageStats()
+        ok = True
+        error: str | None = None
         try:
             resp = await litellm.acompletion(
                 model=model,
@@ -93,21 +107,80 @@ def make_haiku_summariser(
                 api_key=api_key,
                 timeout=timeout_s,
             )
-        except Exception:
+        except Exception as e:
+            ok = False
+            error = f"{type(e).__name__}: {e}"
+            _emit_compactor_record(
+                on_llm_call,
+                ts=ts,
+                t0=t0,
+                model=model,
+                usage=usage,
+                ok=ok,
+                error=error,
+            )
             return None
+        # Best-effort usage extraction. LiteLLM returns either a pydantic
+        # model with `.usage` or a dict; UsageStats.from_usage_obj handles
+        # both. Failure to parse usage must not break the summariser path —
+        # the trace just shows zeros for that call.
+        with contextlib.suppress(Exception):
+            usage_obj = getattr(resp, "usage", None)
+            if usage_obj is None and isinstance(resp, dict):
+                usage_obj = resp.get("usage")
+            if usage_obj is not None:
+                usage = UsageStats.from_usage_obj(usage_obj)
         try:
             content = resp.choices[0].message.content
         except (AttributeError, IndexError):
-            return None
+            content = None
         # Some providers return structured content blocks instead of strings.
         # Treating non-string as failure avoids poisoning rolling_summary
         # with a repr() blob; caller keeps the deterministic version.
         if not isinstance(content, str):
-            return None
-        stripped = content.strip()
-        return stripped or None
+            content = None
+        stripped = content.strip() if content else ""
+        result = stripped or None
+        _emit_compactor_record(
+            on_llm_call,
+            ts=ts,
+            t0=t0,
+            model=model,
+            usage=usage,
+            ok=ok,
+            error=error,
+        )
+        return result
 
     return summarise
+
+
+def _emit_compactor_record(
+    sink: LLMCallSink | None,
+    *,
+    ts: float,
+    t0: float,
+    model: str,
+    usage: UsageStats,
+    ok: bool,
+    error: str | None,
+) -> None:
+    """Push one LLMCallRecord to the configured sink. No-op when no sink
+    is set. Sink exceptions are swallowed — telemetry is best-effort
+    and must not bubble into the compactor loop."""
+    if sink is None:
+        return
+    record = LLMCallRecord(
+        ts=ts,
+        component="compactor",
+        model=model,
+        elapsed_s=time.monotonic() - t0,
+        usage=usage,
+        ok=ok,
+        error=error,
+    )
+    with contextlib.suppress(Exception):
+        sink(record)
 
 
 @dataclass
@@ -132,9 +205,7 @@ class BackgroundCompactor:
     summariser: Summariser | None = None
     summariser_trigger_chars: int = 8_000
     _stop: asyncio.Event = field(init=False, default_factory=asyncio.Event)
-    _summarise_task: asyncio.Task[None] | None = field(
-        init=False, default=None, repr=False
-    )
+    _summarise_task: asyncio.Task[None] | None = field(init=False, default=None, repr=False)
     # Back-off watermark: the rolling_summary length at which the last
     # summariser call completed. A subsequent trigger requires the summary
     # to grow strictly larger — otherwise a summary that legitimately
@@ -201,7 +272,7 @@ class BackgroundCompactor:
         # writer is ever introduced.
         current = self.state.rolling_summary
         if current.startswith(snapshot):
-            tail = current[len(snapshot):]
+            tail = current[len(snapshot) :]
             self.state.rolling_summary = new_stripped + tail
         # else: diverged — someone else wrote; keep their version rather
         #       than clobber with our compressed-only text.

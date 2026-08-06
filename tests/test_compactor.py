@@ -580,3 +580,106 @@ async def test_make_haiku_summariser_returns_none_on_non_string_content(monkeypa
     summariser = make_haiku_summariser(model="anthropic/claude-haiku-4-5")
     out = await summariser("x" * 100)
     assert out is None
+
+
+# --- LLMCallRecord telemetry on the summariser path ---
+
+
+async def test_make_haiku_summariser_emits_llm_call_record_on_success(monkeypatch):
+    """Successful summariser invocations emit one LLMCallRecord with
+    component='compactor', the configured model, ok=True, and usage
+    pulled from the LiteLLM response. Without this, long sessions burn
+    Haiku tokens invisibly — the trace must surface them."""
+    from tmuxllm.compactor import make_haiku_summariser
+    from tmuxllm.llm import LLMCallRecord
+
+    async def fake_acompletion(**kwargs):
+        class _Msg:
+            content = "COMPRESSED"
+
+        class _Choice:
+            message = _Msg()
+
+        class _Usage(dict):
+            pass
+
+        class _Resp:
+            choices = [_Choice()]
+            usage = {"input_tokens": 200, "output_tokens": 30}
+
+        return _Resp()
+
+    import litellm
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    received: list[LLMCallRecord] = []
+    summariser = make_haiku_summariser(
+        model="anthropic/claude-haiku-4-5",
+        on_llm_call=received.append,
+    )
+    out = await summariser("rolling summary text")
+    assert out == "COMPRESSED"
+    assert len(received) == 1
+    rec = received[0]
+    assert rec.component == "compactor"
+    assert rec.model == "anthropic/claude-haiku-4-5"
+    assert rec.usage.input_tokens == 200
+    assert rec.usage.output_tokens == 30
+    assert rec.ok is True
+    assert rec.error is None
+
+
+async def test_make_haiku_summariser_emits_record_on_litellm_error(monkeypatch):
+    """When LiteLLM raises, the summariser still emits one LLMCallRecord
+    with ok=False so the trace shows the failed Haiku attempt — and then
+    returns None as before so the deterministic summary remains in use."""
+    from tmuxllm.compactor import make_haiku_summariser
+    from tmuxllm.llm import LLMCallRecord
+
+    async def exploding_acompletion(**kwargs):
+        raise RuntimeError("429 rate limited")
+
+    import litellm
+
+    monkeypatch.setattr(litellm, "acompletion", exploding_acompletion)
+
+    received: list[LLMCallRecord] = []
+    summariser = make_haiku_summariser(
+        model="anthropic/claude-haiku-4-5",
+        on_llm_call=received.append,
+    )
+    out = await summariser("x" * 100)
+    assert out is None
+    assert len(received) == 1
+    rec = received[0]
+    assert rec.ok is False
+    assert rec.error is not None
+    assert "429" in rec.error
+
+
+async def test_make_haiku_summariser_no_sink_is_silent(monkeypatch):
+    """When `on_llm_call=None`, the summariser does not crash and emits
+    nothing. Backwards compat with existing callers that don't opt into
+    telemetry."""
+    from tmuxllm.compactor import make_haiku_summariser
+
+    async def fake_acompletion(**kwargs):
+        class _Msg:
+            content = "ok"
+
+        class _Choice:
+            message = _Msg()
+
+        class _Resp:
+            choices = [_Choice()]
+
+        return _Resp()
+
+    import litellm
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    summariser = make_haiku_summariser(model="anthropic/claude-haiku-4-5")
+    out = await summariser("x" * 100)
+    assert out == "ok"

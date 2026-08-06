@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -472,3 +473,49 @@ class LiteLLMClient:
             except json.JSONDecodeError:
                 parsed = {"_raw": tool_args_buf}
             yield {"type": "tool_use", "name": tool_name, "input": parsed}
+
+
+@dataclass(frozen=True)
+class LLMCallRecord:
+    """One LLM call's telemetry — for trace output and per-call cost analysis.
+
+    Emitted at every LLM round-trip (Reasoner per-decision streams,
+    Compactor's Haiku summariser invocations). Carries enough information
+    to (a) attribute spend by component, (b) reconstruct a timeline by
+    sorting on `ts`, and (c) feed `cost_per_token` for per-call pricing.
+
+    `ok=False` indicates the provider raised. `usage` may still be all
+    zeros (call failed before any tokens were billed) or partial (provider
+    charged for the prefix it processed); record whatever the call site
+    observed and let downstream tooling decide.
+    """
+
+    ts: float  # time.time() at call start; matches SessionLogger event timestamps
+    component: str  # "reasoner" | "compactor" | (future)
+    model: str
+    elapsed_s: float
+    usage: UsageStats
+    ok: bool = True
+    error: str | None = None
+
+    def to_dict(self) -> dict:
+        """Schema for the SessionLogger `llm_call` record. Keys are
+        load-bearing for downstream replay/cost tooling."""
+        out: dict = {
+            "ts": self.ts,
+            "component": self.component,
+            "model": self.model,
+            "elapsed_s": self.elapsed_s,
+            "usage": self.usage.to_dict(),
+            "ok": self.ok,
+        }
+        if self.error is not None:
+            out["error"] = self.error
+        return out
+
+
+# Synchronous sink — emitted from inside the LLM call wrapper, so it
+# must not block on I/O. SessionLogger writes are cheap (line-flushed
+# JSONL); a CLI tracer that does heavier work should buffer in memory
+# and dump on demand.
+LLMCallSink = Callable[[LLMCallRecord], None]

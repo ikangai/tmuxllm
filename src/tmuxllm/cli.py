@@ -229,6 +229,136 @@ class _Heartbeat:
         threading.Thread(target=self._loop, daemon=True).start()
 
 
+class _LLMCallTracer:
+    """Stderr trace + end-of-run breakdown table for LLM calls.
+
+    Subscribes via `AgentConfig.on_llm_call`. Prints one stderr line per
+    call (so the user sees spend accumulating live) and accumulates
+    records into a per-(component, model) bucket for the final summary.
+
+    The breakdown answers the question "which component is spending and
+    on what model?" — the trigger for this work, since cost optimisation
+    requires attribution before swapping models. A model-cheaper variant
+    of the Reasoner saves ~99% of spend; a model-cheaper Compactor saves
+    ~1%. The table makes that ratio visible.
+    """
+
+    def __init__(self) -> None:
+        # Records preserved in arrival order; the breakdown groups them
+        # by (component, model) at print time.
+        self._records: list = []
+
+    def __call__(self, record) -> None:  # noqa: ANN001 - LLMCallRecord typed at use site
+        self._records.append(record)
+        # Lazy import — _compute_cost_usd lives in agent.py and `cli`
+        # already imports `agent`. Importing inside the method keeps the
+        # cost helper out of the cli module's import-time graph.
+        from .agent import _compute_cost_usd  # noqa: PLC0415
+
+        cost = _compute_cost_usd(record.model, record.usage)
+        cost_str = f" cost=${cost:.4f}" if cost is not None else ""
+        ok_str = "" if record.ok else f" ERROR={record.error}"
+        print(
+            f"[trace] {record.component} {record.model} "
+            f"in={record.usage.input_tokens} out={record.usage.output_tokens} "
+            f"cache_read={record.usage.cache_read_tokens} "
+            f"cache_creation={record.usage.cache_creation_tokens} "
+            f"elapsed={record.elapsed_s:.1f}s{cost_str}{ok_str}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def emit_breakdown(self) -> None:
+        """Print the per-(component, model) summary table to stderr.
+
+        Aggregates calls, tokens, elapsed, and cost. Cost is the sum of
+        per-call costs; rows where any individual call's model wasn't in
+        LiteLLM's price table get a `*` marker so users know the figure
+        is a lower bound, not the full picture.
+        """
+        if not self._records:
+            return
+        from .agent import _compute_cost_usd  # noqa: PLC0415
+
+        # Group by (component, model), preserving first-seen order.
+        rows: dict[tuple[str, str], dict] = {}
+        for r in self._records:
+            key = (r.component, r.model)
+            row = rows.setdefault(
+                key,
+                {
+                    "calls": 0,
+                    "in": 0,
+                    "out": 0,
+                    "cache_read": 0,
+                    "cache_creation": 0,
+                    "elapsed": 0.0,
+                    "cost": 0.0,
+                    "any_unpriced": False,
+                },
+            )
+            row["calls"] += 1
+            row["in"] += r.usage.input_tokens
+            row["out"] += r.usage.output_tokens
+            row["cache_read"] += r.usage.cache_read_tokens
+            row["cache_creation"] += r.usage.cache_creation_tokens
+            row["elapsed"] += r.elapsed_s
+            cost = _compute_cost_usd(r.model, r.usage)
+            if cost is None:
+                row["any_unpriced"] = True
+            else:
+                row["cost"] += cost
+
+        print("trace summary:", file=sys.stderr)
+        header = (
+            f"  {'component':<10} {'model':<38} {'calls':>5} {'in':>8} "
+            f"{'out':>6} {'cache_read':>10} {'elapsed':>8} {'cost':>10}"
+        )
+        print(header, file=sys.stderr)
+        total_calls = 0
+        total_in = 0
+        total_out = 0
+        total_cache_read = 0
+        total_elapsed = 0.0
+        total_cost = 0.0
+        any_unpriced = False
+        for (component, model), row in rows.items():
+            cost_str = (
+                f"${row['cost']:.4f}" + ("*" if row["any_unpriced"] else "")
+                if row["cost"] > 0 or not row["any_unpriced"]
+                else "n/a"
+            )
+            print(
+                f"  {component:<10} {model:<38} {row['calls']:>5} "
+                f"{row['in']:>8} {row['out']:>6} {row['cache_read']:>10} "
+                f"{row['elapsed']:>7.1f}s {cost_str:>10}",
+                file=sys.stderr,
+            )
+            total_calls += row["calls"]
+            total_in += row["in"]
+            total_out += row["out"]
+            total_cache_read += row["cache_read"]
+            total_elapsed += row["elapsed"]
+            total_cost += row["cost"]
+            any_unpriced |= row["any_unpriced"]
+        total_cost_str = (
+            f"${total_cost:.4f}" + ("*" if any_unpriced else "")
+            if total_cost > 0 or not any_unpriced
+            else "n/a"
+        )
+        print(
+            f"  {'total':<10} {'':<38} {total_calls:>5} "
+            f"{total_in:>8} {total_out:>6} {total_cache_read:>10} "
+            f"{total_elapsed:>7.1f}s {total_cost_str:>10}",
+            file=sys.stderr,
+        )
+        if any_unpriced:
+            print(
+                "  * cost partial: at least one call's model is not in LiteLLM's price table",
+                file=sys.stderr,
+            )
+
+
 def _leaf_exceptions(eg: BaseExceptionGroup) -> list[BaseException]:
     """Flatten a (possibly nested) ExceptionGroup into its leaf exceptions."""
     out: list[BaseException] = []
@@ -276,6 +406,10 @@ def _run_agent_exit_code(cfg: AgentConfig, *, as_json: bool = False) -> int:
                     "summary": result.summary,
                     "decisions": result.decisions,
                     "tokens": result.total_usage.to_dict(),
+                    "elapsed_s": round(result.elapsed_s, 3),
+                    "cost_usd": (
+                        round(result.cost_usd, 6) if result.cost_usd is not None else None
+                    ),
                 }
             )
         )
@@ -354,6 +488,16 @@ def main(argv: list[str] | None = None) -> int:
         "--no-session-log",
         action="store_true",
         help="Disable the replay session log entirely (no file written).",
+    )
+    p.add_argument(
+        "--trace",
+        action="store_true",
+        help=(
+            "Print a per-LLM-call trace to stderr (one line per round-trip) "
+            "and a per-(component, model) breakdown table at the end of the "
+            "run. Use to attribute spend by component (reasoner vs. "
+            "compactor) when evaluating cheaper-model swaps."
+        ),
     )
     p.add_argument(
         "--json",
@@ -505,6 +649,15 @@ def main(argv: list[str] | None = None) -> int:
     elif args.session_log is not None:
         cfg_kwargs["session_log_path"] = Path(args.session_log)
 
+    # --trace: install a per-call sink that prints stderr lines live and
+    # accumulates records for the end-of-run breakdown table. The sink
+    # is composed with the SessionLogger inside run_agent (the JSONL log
+    # always gets the records too, regardless of --trace).
+    tracer: _LLMCallTracer | None = None
+    if args.trace:
+        tracer = _LLMCallTracer()
+        cfg_kwargs["on_llm_call"] = tracer
+
     cfg = AgentConfig(
         pane=pane,
         socket_path=str(agent_sock),
@@ -518,6 +671,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run_agent_exit_code(cfg, as_json=args.json)
     finally:
+        if tracer is not None:
+            tracer.emit_breakdown()
         heartbeat.stop()
         if owns_session and not args.keep:
             subprocess.run(
