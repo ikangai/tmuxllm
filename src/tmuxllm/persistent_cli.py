@@ -112,6 +112,29 @@ def _spawn_tmux_session(cwd: str) -> tuple[str, str]:
     return socket, pane
 
 
+# How long cmd_spawn waits for the supervisor to register its pid file.
+# Module-level so tests can shrink it instead of sitting out the wait.
+_REGISTER_DEADLINE_S = 5.0
+
+
+def _kill_tmux_server(sock_name: str) -> None:
+    """Best-effort kill of an agent's tmux server + socket-file unlink.
+
+    tmux on macOS doesn't always unlink the socket file on kill-server
+    (same workaround as cli.py / shell_session.py / tests/conftest.py) —
+    without the unlink, dead socket files accumulate in /tmp/tmux-<uid>/.
+    """
+    subprocess.run(
+        ["tmux", "-L", sock_name, "kill-server"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    sock_path = Path(f"/tmp/tmux-{os.getuid()}/{sock_name}")  # noqa: S108 — tmux's dir
+    with contextlib.suppress(FileNotFoundError):
+        sock_path.unlink()
+
+
 def cmd_spawn(
     name: str,
     profile: str | None,
@@ -185,10 +208,14 @@ def cmd_spawn(
     # check looks for pid file + live process — the supervisor writes
     # its pid file early on startup, so this should land within
     # milliseconds. Bail with a clear message if it dies first.
-    deadline = time.time() + 5.0
+    deadline = time.time() + _REGISTER_DEADLINE_S
     while time.time() < deadline:
         if proc.poll() is not None:
-            shutil.rmtree(base, ignore_errors=True)
+            # Kill the server spawned above — leaking it here left a live
+            # `while true; do bash -i; done` pane with no surviving record
+            # of its socket name, unreachable even by cmd_kill. Keep the
+            # agent dir so the log_path this message points at exists.
+            _kill_tmux_server(socket)
             return _die(
                 f"supervisor exited prematurely (rc={proc.returncode}); see {log_path} for details",
             )
@@ -216,7 +243,11 @@ def cmd_spawn(
                 print(f"  bootstrap task: {task.id}", file=sys.stderr)
             return 0
         time.sleep(0.05)
-    return _die("supervisor did not register within 5s")
+    # Supervisor is alive but never registered — reap it and the server.
+    with contextlib.suppress(ProcessLookupError):
+        proc.terminate()
+    _kill_tmux_server(socket)
+    return _die(f"supervisor did not register within {_REGISTER_DEADLINE_S:.0f}s")
 
 
 def cmd_list() -> int:
@@ -361,12 +392,7 @@ def cmd_kill(name: str) -> int:
     if socket.is_file():
         sock_name = socket.read_text().strip()
         if sock_name:
-            subprocess.run(
-                ["tmux", "-L", sock_name, "kill-server"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            _kill_tmux_server(sock_name)
 
     shutil.rmtree(base, ignore_errors=True)
     print(f"killed: {name}")

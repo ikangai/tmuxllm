@@ -515,15 +515,11 @@ def test_spawn_pane_survives_inner_shell_exit(runtime_dir, monkeypatch):
             f"respawned shell didn't accept commands. capture:\n{capture.stdout}"
         )
     finally:
+        # Not cmd_kill: the stub wrote pytest's own pid into the pid
+        # file, so cmd_kill would SIGTERM the test runner itself.
         socket_path = p.socket_file(name)
         if socket_path.is_file():
-            sock = socket_path.read_text().strip()
-            subprocess.run(
-                ["tmux", "-L", sock, "kill-server"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            pc._kill_tmux_server(socket_path.read_text().strip())
         shutil.rmtree(p.agent_dir(name), ignore_errors=True)
 
 
@@ -590,3 +586,81 @@ def test_persistent_e2e_full_lifecycle(runtime_dir, monkeypatch):
 
     # After kill, the agent dir is gone and the supervisor is dead.
     assert not p.agent_dir(name).exists()
+
+
+# ---- teardown-leak regressions: spawn failure paths must not leak ----
+
+
+def _new_agent_sockets(before: set[str]) -> set[str]:
+    """tmuxllm-agent-* entries in tmux's socket dir that appeared since
+    `before`. tmux on macOS doesn't always unlink sockets on kill-server,
+    so a clean teardown must leave no NEW entries — live or dead."""
+    sock_dir = Path(f"/tmp/tmux-{os.getuid()}")  # noqa: S108 — tmux's dir, not ours
+    now = {e.name for e in sock_dir.iterdir()} if sock_dir.is_dir() else set()
+    return {n for n in now - before if n.startswith("tmuxllm-agent-")}
+
+
+def _snapshot_sockets() -> set[str]:
+    sock_dir = Path(f"/tmp/tmux-{os.getuid()}")  # noqa: S108
+    return {e.name for e in sock_dir.iterdir()} if sock_dir.is_dir() else set()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_spawn_kills_tmux_server_when_supervisor_dies(runtime_dir, monkeypatch):
+    """Supervisor exits prematurely → cmd_spawn must kill the tmux
+    server it just created (previously it leaked a live server whose
+    socket record the same branch rmtree'd — unadoptable forever) and
+    must leave the agent dir so the supervisor.log its error message
+    references actually exists."""
+    before = _snapshot_sockets()
+    monkeypatch.setattr(
+        pc, "_launch_supervisor", lambda name, log_path: subprocess.Popen(["false"])
+    )
+    rc = pc.cmd_spawn("dies-early", profile=None)
+    assert rc == 1
+    leaked = _new_agent_sockets(before)
+    assert leaked == set(), f"leaked tmux sockets/servers: {sorted(leaked)}"
+    assert p.agent_dir("dies-early").is_dir(), (
+        "agent dir must survive so the referenced supervisor.log is readable"
+    )
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_spawn_registration_timeout_kills_server_and_supervisor(runtime_dir, monkeypatch):
+    """Supervisor stays alive but never registers → cmd_spawn must kill
+    both the tmux server and the abandoned supervisor process."""
+    before = _snapshot_sockets()
+    monkeypatch.setattr(pc, "_REGISTER_DEADLINE_S", 0.5, raising=False)
+    procs: list[subprocess.Popen] = []
+
+    def fake_launch(name, log_path):
+        proc = subprocess.Popen(["sleep", "60"])
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(pc, "_launch_supervisor", fake_launch)
+    rc = pc.cmd_spawn("never-registers", profile=None)
+    assert rc == 1
+    leaked = _new_agent_sockets(before)
+    assert leaked == set(), f"leaked tmux sockets/servers: {sorted(leaked)}"
+    assert procs, "fake supervisor was not launched"
+    try:
+        procs[0].wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        procs[0].kill()
+        pytest.fail("abandoned supervisor process was left running")
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_kill_unlinks_tmux_socket_file(runtime_dir):
+    """cmd_kill must remove the socket file after kill-server — tmux on
+    macOS doesn't always unlink it, and dead socket files accumulate."""
+    before = _snapshot_sockets()
+    sock, _pane = pc._spawn_tmux_session(str(Path.cwd()))
+    base = p.agent_dir("sockful")
+    base.mkdir(parents=True)
+    p.socket_file("sockful").write_text(sock)
+    rc = pc.cmd_kill("sockful")
+    assert rc == 0
+    leaked = _new_agent_sockets(before)
+    assert leaked == set(), f"socket file left behind after kill: {sorted(leaked)}"
